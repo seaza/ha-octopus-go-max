@@ -1,0 +1,12 @@
+# HC-39 (30 Nov 2026): second-car presence switch.
+# User: keep EV2 in Tesla Fleet; disable everything else for EV2.
+# When off, steering, slot_max reserve, overnight, amp sizing, dashboards and the
+# joint planner ignore EV2. Wall Connector 2 and Tesla Fleet entities are left
+# untouched so a replacement can be enabled by turning this back on.
+# initial: false applies on first create; the live state is also set off on deploy.
+
+input_boolean:
+  evplan_ev2_present:
+    name: EV2 / second car present
+    icon: mdi:car-electric
+    initial: false

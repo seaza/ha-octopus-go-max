@@ -1,0 +1,280 @@
+# EV plan - HC-44 Octopus write confirm (evplan path only; does not edit iog_* files).
+#
+# After Phase 2 writes Ready-By / target through script.evplan_steer_write_preferences,
+# that script confirms the Octopus select and charge target actually match, and
+# retries by clearing input_text.iog_ev_*_pref_last_signature then calling
+# script.iog_ev_write_octopus_preferences again. HC-48: this package no longer
+# itself calls the writer. The 22:30 snapshot and the noon reset still run.
+#
+# This package adds:
+#   - input_text.evplan_octopus_confirm_status (last confirm / failure line)
+#   - a 22:30 snapshot of the cover plan's overnight_target_pct, reset daily at
+#     12:00. SoC rising afterwards must not raise the Octopus target.
+#   - a 22:30-23:30 check that logs whether Octopus already matches 05:30 and
+#     that frozen snapshot. HC-48: it does not write Ready-By or target. The
+#     30 Nov 22:30-23:10 retry wrote 05:30 / 89% and led to the 23:00 dispatch.
+#     Fail-safe if entities, the cover plan, or the snapshot are unavailable.
+#     Does not command the Tesla, the inverter, or bump charge.
+#
+# Never edit or replace iog_* packages.
+
+input_text:
+  evplan_octopus_confirm_status:
+    name: EV Plan - Last Octopus write confirm
+    max: 255
+
+  evplan_overnight_target_snapshot_day:
+    name: EV Plan - Overnight target snapshot date (YYYY-MM-DD of the 22:30 take)
+    max: 16
+    initial: ""
+
+input_number:
+  evplan_overnight_target_snapshot:
+    name: EV Plan - Frozen overnight Ready-By target (22:30 snapshot)
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+    initial: 0
+    unit_of_measurement: "%"
+
+automation:
+  - id: evplan_overnight_octopus_confirm
+    alias: EV Plan - Confirm overnight Ready-By reached Octopus (22:30-23:30)
+    description: >-
+      Check for the 22:30-23:30 window. If the Octopus target_time select and
+      charge target do not match 05:30 / the frozen overnight target, log it.
+      HC-48: do not write Octopus Ready-By or target from this automation.
+      Fail-safe when the cover plan or Octopus entities are unavailable.
+      No Tesla commands.
+    mode: queued
+    max: 2
+    triggers:
+      - trigger: time
+        at: "22:31:00"
+      - trigger: time
+        at: "22:40:00"
+      - trigger: time
+        at: "22:50:00"
+      - trigger: time
+        at: "23:00:00"
+      - trigger: time
+        at: "23:10:00"
+      - trigger: time
+        at: "23:20:00"
+    conditions:
+      - condition: time
+        after: "22:30:00"
+        before: "23:30:00"
+      - condition: state
+        entity_id: input_boolean.evplan_steer_enabled
+        state: "on"
+      - condition: template
+        value_template: >-
+          {% set st = states('sensor.evplan_cover_plan') %}
+          {{ st not in ['unknown', 'unavailable', 'none', 'None', ''] }}
+      - condition: template
+        value_template: >-
+          {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+          {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+          {{ not (cov.get('plunge_or_happy_hour') | default(false) | bool) }}
+      - condition: template
+        value_template: >-
+          {% set day = states('input_text.evplan_overnight_target_snapshot_day') %}
+          {% set tgt = states('input_number.evplan_overnight_target_snapshot') | int(0) %}
+          {% set today = now().strftime('%Y-%m-%d') %}
+          {% set yest = (now() - timedelta(days=1)).strftime('%Y-%m-%d') %}
+          {% set m = now().hour * 60 + now().minute %}
+          {% set day_ok = (m >= 720 and day == today) or (m < 720 and day == yest) %}
+          {{ day_ok and 50 <= tgt <= 100 }}
+    actions:
+      - variables:
+          cov_raw: "{{ state_attr('sensor.evplan_cover_plan', 'plan') }}"
+          cov: "{{ cov_raw if cov_raw is mapping else (cov_raw | from_json if cov_raw else {}) }}"
+          ready_hh: "05:30"
+          target_pct: "{{ states('input_number.evplan_overnight_target_snapshot') | int(0) }}"
+          cars: "{{ ['ev1'] if not is_state('input_boolean.evplan_ev2_present', 'on') else ['ev1', 'ev2'] }}"
+      - condition: template
+        value_template: "{{ (target_pct | int) >= 50 and (target_pct | int) <= 100 }}"
+      - repeat:
+          for_each: "{{ cars }}"
+          sequence:
+            - variables:
+                car_id: "{{ repeat.item }}"
+                dev: "{{ {'ev1': 'your_octopus_ev1_device_id', 'ev2': 'your_octopus_ev2_device_id'}[car_id] }}"
+                sel: "{{ 'select.octopus_energy_' ~ dev ~ '_intelligent_target_time' }}"
+                num: "{{ 'number.octopus_energy_' ~ dev ~ '_intelligent_charge_target' }}"
+                available: >-
+                  {{ states(sel) not in ['unknown', 'unavailable', 'none', 'None', '']
+                     and states(num) not in ['unknown', 'unavailable', 'none', 'None', ''] }}
+                matched: "{{ states(sel) == ready_hh and (states(num) | float(-1) | round(0) | int) == (target_pct | int) }}"
+            - choose:
+                - conditions:
+                    - condition: template
+                      value_template: "{{ not available }}"
+                  sequence:
+                    - action: logbook.log
+                      continue_on_error: true
+                      data:
+                        name: EV Plan steering
+                        message: "Overnight confirm skipped for {{ car_id }}: Octopus entities unavailable (fail-safe)."
+                    - action: input_text.set_value
+                      continue_on_error: true
+                      target:
+                        entity_id: input_text.evplan_octopus_confirm_status
+                      data:
+                        value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car_id ~ ': overnight check skipped, entities unavailable')[:255] }}"
+                - conditions:
+                    - condition: template
+                      value_template: "{{ matched }}"
+                  sequence:
+                    - action: logbook.log
+                      continue_on_error: true
+                      data:
+                        name: EV Plan steering
+                        message: "Overnight confirm already ok for {{ car_id }}: Ready-By {{ ready_hh }}, target {{ target_pct | int }}%."
+                - conditions:
+                    - condition: template
+                      value_template: "{{ available and not matched }}"
+                  sequence:
+                    - action: logbook.log
+                      continue_on_error: true
+                      data:
+                        name: EV Plan steering
+                        message: "Overnight confirm differs for {{ car_id }}: wanted {{ ready_hh }} / {{ target_pct | int }}%, got {{ states(sel) }} / {{ states(num) }}. Not writing."
+                    - action: input_text.set_value
+                      continue_on_error: true
+                      target:
+                        entity_id: input_text.evplan_octopus_confirm_status
+                      data:
+                        value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car_id ~ ': overnight check differs, not writing ' ~ ready_hh ~ ' / ' ~ (target_pct | int) ~ '%')[:255] }}"
+
+
+  - id: evplan_overnight_target_snapshot_take
+    alias: EV Plan - Take 22:30 overnight target snapshot
+    description: >-
+      Once per evening, at 22:30 (and again later in the 22:30-23:30 window if
+      the first attempt could not, because the cover plan was unavailable),
+      freeze overnight_target_pct. Later SoC rises must not change it. Fail-safe
+      if the cover plan is unavailable or it is a plunge / happy-hour.
+    mode: single
+    triggers:
+      - trigger: time
+        at: "22:30:00"
+      - trigger: time
+        at: "22:31:00"
+      - trigger: time
+        at: "22:40:00"
+      - trigger: time
+        at: "22:50:00"
+      - trigger: time
+        at: "23:00:00"
+      - trigger: time
+        at: "23:10:00"
+      - trigger: time
+        at: "23:20:00"
+    conditions:
+      - condition: time
+        after: "22:29:00"
+        before: "23:30:00"
+    actions:
+      - variables:
+          day: "{{ states('input_text.evplan_overnight_target_snapshot_day') }}"
+          snap: "{{ states('input_number.evplan_overnight_target_snapshot') | int(0) }}"
+          today: "{{ now().strftime('%Y-%m-%d') }}"
+          already: "{{ day == now().strftime('%Y-%m-%d') and 50 <= (states('input_number.evplan_overnight_target_snapshot') | int(0)) <= 100 }}"
+          cover_st: "{{ states('sensor.evplan_cover_plan') }}"
+          cov_raw: "{{ state_attr('sensor.evplan_cover_plan', 'plan') }}"
+          cov: "{{ cov_raw if cov_raw is mapping else (cov_raw | from_json if cov_raw else {}) }}"
+          live: "{{ cov.overnight_target_pct if cov is mapping else none }}"
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ already }}"
+            sequence:
+              - action: logbook.log
+                continue_on_error: true
+                data:
+                  name: EV Plan steering
+                  message: "Overnight target snapshot already frozen at {{ snap }}% for {{ day }}."
+          - conditions:
+              - condition: template
+                value_template: "{{ cover_st in ['unknown', 'unavailable', 'none', 'None', ''] }}"
+            sequence:
+              - action: logbook.log
+                continue_on_error: true
+                data:
+                  name: EV Plan steering
+                  message: "Overnight target snapshot skipped: cover plan unavailable (fail-safe)."
+              - action: input_text.set_value
+                continue_on_error: true
+                target:
+                  entity_id: input_text.evplan_octopus_confirm_status
+                data:
+                  value: "{{ (now().strftime('%H:%M') ~ ' snapshot skipped, cover plan unavailable')[:255] }}"
+          - conditions:
+              - condition: template
+                value_template: "{{ cov.get('plunge_or_happy_hour') | default(false) | bool }}"
+            sequence:
+              - action: logbook.log
+                continue_on_error: true
+                data:
+                  name: EV Plan steering
+                  message: "Overnight target snapshot skipped: plunge or happy-hour."
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ live is not none and live != ''
+                     and 50 <= (live | float(0) | round(0) | int(0)) <= 100 }}
+            sequence:
+              - action: input_number.set_value
+                target:
+                  entity_id: input_number.evplan_overnight_target_snapshot
+                data:
+                  value: "{{ live | float(0) | round(0) | int(0) }}"
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.evplan_overnight_target_snapshot_day
+                data:
+                  value: "{{ today }}"
+              - action: logbook.log
+                continue_on_error: true
+                data:
+                  name: EV Plan steering
+                  message: "Overnight target snapshot frozen at {{ live | float(0) | round(0) | int(0) }}% for {{ today }}."
+          - conditions:
+              - condition: template
+                value_template: "{{ true }}"
+            sequence:
+              - action: logbook.log
+                continue_on_error: true
+                data:
+                  name: EV Plan steering
+                  message: "Overnight target snapshot skipped: overnight_target_pct missing or out of range (fail-safe)."
+
+  - id: evplan_overnight_target_snapshot_reset
+    alias: EV Plan - Reset overnight target snapshot at noon
+    description: >-
+      Clears the previous evening's frozen overnight target at 12:00 so the next
+      22:30 window can take a fresh snapshot. The snapshot stays valid from 22:30
+      through 05:30-11:00 the following morning (past midnight) until this reset.
+    mode: single
+    triggers:
+      - trigger: time
+        at: "12:00:00"
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_overnight_target_snapshot
+        data:
+          value: 0
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.evplan_overnight_target_snapshot_day
+        data:
+          value: ""
+      - action: logbook.log
+        continue_on_error: true
+        data:
+          name: EV Plan steering
+          message: "Overnight target snapshot cleared for the next evening."

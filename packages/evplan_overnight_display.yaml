@@ -1,0 +1,173 @@
+# HC-94 (12 Dec 2026): read-only display feed of EV1' 23:30-05:30 manual overnight charge.
+# It repeats the numbers the overnight handover plan uses (evplan_overnight_handover.yaml, script evplan_handover_plan, EV1 only)
+# and turns the remaining kWh into half-hour slots at the full charge rate, so the EV plan views and the Shared Demand Model can show them.
+# It never commands anything: no actions, no writes. Rollback: delete this file and reload templates.
+template:
+  - sensor:
+      - name: EV Plan Overnight Charge Plan
+        unique_id: evplan_overnight_charge_plan
+        default_entity_id: sensor.evplan_overnight_charge_plan
+        icon: mdi:car-clock
+        state: >-
+          {% set p = state_attr('sensor.evplan_overnight_charge_plan', 'plan') %}
+          {% set p = p if p is mapping else (p | from_json if p else {}) %}
+          {% set n = (p.get('rows') or []) | count %}
+          {{ ('manual charge: ' ~ n ~ ' slot' ~ ('' if n == 1 else 's')) if n > 0 else 'none' }}
+        attributes:
+          rows: >-
+            {% set p = state_attr('sensor.evplan_overnight_charge_plan', 'plan') %}
+            {% set p = p if p is mapping else (p | from_json if p else {}) %}
+            {{ p.get('rows') or [] }}
+          plan: >-
+                    {% set kw = states('input_number.evplan_handover_ev_kw') | float(3.5) %}
+                    {% set rel = states('input_number.evplan_handover_reliability') | float(0.5) %}
+                    {% set margin = states('input_number.evplan_handover_margin_min') | float(60) %}
+                    {% set db = states('input_number.evplan_handover_deadband_kwh') | float(0.3) %}
+                    {% set pre = states('input_number.evplan_handover_preleave_min') | float(60) %}
+                    {% set nowts = as_timestamp(now()) %}
+                    {% set s = as_timestamp(today_at('23:30') if now().hour >= 12 else today_at('23:30') - timedelta(days=1)) %}
+                    {% set t530 = s + 21600 %}
+                    {% set in_night = s <= nowts < t530 %}
+                    {% set bad = ['unknown', 'unavailable', 'none', ''] %}
+                    {% set CARS = {
+                      'ev1': {'vin': 'YOUR_EV1_VIN', 'soc': 'sensor.ev1_battery_level', 'cached': 'input_number.agile_ev_ev1_persistent_soc',
+                                'pack': 'input_number.agile_ev_battery_capacity_kwh', 'trk': 'device_tracker.ev1_location', 'cab': 'binary_sensor.ev1_charge_cable',
+                                'unifi': 'device_tracker.ev1_unifi', 'lasthome': 'input_boolean.agile_ev_ev1_last_home', 'hctx': 'ev1_home_charge_context',
+                                'charging': 'sensor.ev1_charging', 'sw': 'switch.ev1_charge', 'managed': 'input_boolean.iog_octopus_managed_ev1',
+                                'smart': 'switch.octopus_energy_your_octopus_ev1_device_id_intelligent_smart_charge',
+                                'cap': 'sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_charge_cap_hours',
+                                'disp': 'binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching'} } %}
+                    {% set wc1 = states('sensor.wall_connector_vehicle') | string | trim | upper %}
+                    {% set wc2 = states('sensor.wall_connector_vehicle_2') | string | trim | upper %}
+                    {% set ns = namespace(cars={}) %}
+                    {% for car, c in CARS.items() %}
+                      {% set live = states(c.soc) %}
+                      {% set cached = states(c.cached) | float(-1) %}
+                      {% set asleep = live in bad %}
+                      {% set soc = (live | float(-1)) if not asleep else (cached if 0 < cached <= 100 else -1) %}
+                      {% set wc_vin = wc1 == c.vin or wc2 == c.vin %}
+                      {% set wc_kw = (states('sensor.wall_connector_power') | float(0) if wc1 == c.vin else (states('sensor.wall_connector_power_2') | float(0) if wc2 == c.vin else 0)) %}
+                      {% set trk = states(c.trk) %}
+                      {% set cab = states(c.cab) %}
+                      {% set hctx = state_attr('binary_sensor.agile_ev_home_charge_context', c.hctx) is sameas true %}
+                      {% if wc_vin %}
+                        {% set home = true %}{% set plugged = true %}
+                      {% else %}
+                        {% set home = trk == 'home' or (trk in bad and (is_state(c.unifi, 'home') or (is_state(c.lasthome, 'on') and hctx))) %}
+                        {% set plugged = cab == 'on' or (cab in bad and hctx) %}
+                      {% endif %}
+                      {% set pack = states(c.pack) | float(60) %}
+                      {# HC-66: Leave-By is the Actual Leave-By only (input_datetime.evplan_<car>_leave_by); the IOG Ready-By is a steering output and is never read
+                         as a deadline. If the Actual Leave-By cannot be read the car is planned to be full by 05:30 (charged by hand overnight), never a guessed time. #}
+                      {% set lb = states('input_datetime.evplan_' ~ car ~ '_leave_by') %}
+                      {% set lb_ok = lb | length >= 5 and lb not in bad %}
+                      {% set tgt = states('input_number.evplan_' ~ car ~ '_leave_target') | float(-1) %}
+                      {% set tgt = tgt if 0 < tgt <= 100 else 100 %}
+                      {% set lbh = lb[0:2] | int(0) if lb_ok else 5 %}{% set lbm = lb[3:5] | int(0) if lb_ok else 30 %}
+                      {% set leave = as_timestamp(today_at('%02d:%02d' | format(lbh, lbm)) - timedelta(days=1)) %}
+                      {% set leave = leave + 86400 if leave <= s else leave %}
+                      {% set leave = leave + 86400 if leave <= s else leave %}
+                      {% set leave = leave + 86400 if leave <= s else leave %}
+                      {% set leave = leave if lb_ok else t530 %}
+                      {% set need = [0, (tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+                      {# HC-66: hours that post-05:30 Octopus slots can really give before Leave-By. Cap hours used come from Octopus's own figure for the
+                         noon-to-noon period that holds tonight (6 h minus used); a Leave-By after noon also gets the fresh 6 h that starts at 12:00.
+                         Manual (hand) charging does not count toward the cap. If Octopus's figure cannot be read, assume none is left (charge by hand). #}
+                      {# HC-101: use the car's actual full-rate power (32 A x 0.226 = 7.232 kW for EV1 alone; 16 A x 0.226 = 3.616 kW for EV2 or shared),
+                         apply Leave-By margin to the wall-clock deadline (leave_eff) rather than subtracting it from remaining Octopus cap hours, and do not
+                         halve cap hours again with reliability (cap_left_h already bounds what Octopus can grant). #}
+                      {% set ev2_on = is_state('input_boolean.evplan_ev2_present', 'on') %}
+                      {% set car_kw = 3.616 if (car == 'ev2' or ev2_on) else 7.232 %}
+                      {% set noon = s + 45000 %}
+                      {% set cap_used = states(c.cap) | float(-1) %}
+                      {% set cap_left_h = [0, 6 - cap_used] | max if cap_used >= 0 else 0 %}
+                      {% set leave_eff = leave - margin * 60 %}
+                      {% set pre_h = [0, ([leave_eff, noon] | min) - t530] | max / 3600 %}
+                      {% set late_h = [0, leave_eff - noon] | max / 3600 %}
+                      {% set slot_h = [pre_h, cap_left_h] | min + [late_h, 6] | min %}
+                      {% set post_h = slot_h %}
+                      {% set cover = ([need, post_h * car_kw] | min) if post_h > 0 else 0 %}
+                      {% set night_tgt = [0, tgt - cover / pack * 100] | max %}
+                      {% set slots_tgt = night_tgt %}
+                      {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+                      {% set lead_min = (cover / car_kw * 60 * 1.5 + margin) if cover > 0.05 else 0 %}
+                      {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+                      {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+                      {% set cov_ok = states('sensor.evplan_cover_plan') not in bad %}
+                      {% set use_cover = cov_ok and (cov.get('morning_starts') or []) and not (cov.get('plunge_or_happy_hour') | default(false) | bool) %}
+                      {% if use_cover %}
+                        {% set ot = cov.get('overnight_target_pct') %}
+                        {% set snap_tgt = states('input_number.evplan_overnight_target_snapshot') | int(0) %}
+                        {% set snap_day = states('input_text.evplan_overnight_target_snapshot_day') %}
+                        {% set today = now().strftime('%Y-%m-%d') %}
+                        {% set yest = (now() - timedelta(days=1)).strftime('%Y-%m-%d') %}
+                        {% set hm = now().hour * 60 + now().minute %}
+                        {% set snap_ok = (50 <= snap_tgt <= 100) and ((hm >= 720 and snap_day == today) or (hm < 720 and snap_day == yest)) %}
+                        {% if snap_ok %}
+                          {% set night_tgt = [snap_tgt, slots_tgt] | min %}
+                          {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+                        {% elif ot is not none and ot != '' %}
+                          {% set night_tgt = [[0, [100, ot | float(night_tgt) | round(0)] | min] | max, slots_tgt] | min %}
+                          {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+                        {% endif %}
+                        {% set reenable = t530 %}
+                        {% set write_leave_prefs = false %}
+                      {% else %}
+                        {% set reenable = [t530, leave - lead_min * 60] | max if cover > 0.05 else t530 %}
+                        {# HC-48: give_back turns smart charging back on only. It must
+                           not write Octopus Ready-By or target (the old branch used to
+                           write Leave-By when morning cover slots were missing). #}
+                        {% set write_leave_prefs = false %}
+                      {% endif %}
+                      {# HC-66: the cover-plan / 22:30 snapshot target may raise the night target but never lower it below what the post-05:30 slots cannot cover. #}
+                      {% set night_tgt = [night_tgt, slots_tgt] | max %}
+                      {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+                      {% set charging = is_state(c.sw, 'on') or is_state(c.charging, 'charging') %}
+                      {% set hvac_draw = wc_kw > 0.5 and not charging %}
+                      {% set preleave = (leave - pre * 60) <= nowts < leave and in_night %}
+                      {% set managed = is_state(c.managed, 'on') %}
+                      {% set avail = home and plugged and managed and soc >= 0 %}
+                      {% set want = avail and in_night and need_night >= db %}
+                      {% set hold = avail and preleave and hvac_draw and (tgt >= 99.5 or soc < tgt) %}
+                      {# HC-79: skip the start entirely when the car says complete or is at 99 % or more (Fleet float if known, else the whole-number level) #}
+                      {% set fl = states('sensor.ev1_fleet_soc') | float(-1) if car == 'ev1' else -1 %}
+                      {% set skip_start = is_state(c.charging, 'complete') or ((fl if fl >= 0 else soc) >= 99) %}
+                      {% set would_want = avail and need_night >= db and not skip_start %}
+                      {% set want = want and not skip_start %}
+                      {% set hold = hold and not skip_start %}
+                      {% set stop = charging and in_night and soc >= 0 and soc >= night_tgt and night_tgt < 99.5 and need_night < 0.05 %}
+                      {% set ns.cars = dict(ns.cars, **{car: dict(avail=avail, home=home, plugged=plugged, managed=managed, soc=soc, soc_src=('none' if soc < 0 else ('cached' if asleep else 'live')),
+                            wc_vin=wc_vin, wc_kw=wc_kw, target=tgt, night_target=night_tgt | round(1), pack=pack, leave_ts=leave, need_kwh=need | round(2), cover_kwh=cover | round(2),
+                            need_night_kwh=need_night | round(2), slots_target=slots_tgt | round(1), slot_h=slot_h | round(2), cap_left_h=cap_left_h | round(2), cap_ok=(cap_used >= 0),
+                            leave_by_ok=lb_ok, dispatching=is_state(c.disp, 'on'), reenable_ts=reenable, charging=charging, hvac_draw=hvac_draw, preleave=preleave,
+                            want_charge=want, hold_charge=hold, stop_charge=stop, sw=c.sw, smart=c.smart, charging_sensor=c.charging,
+                            write_leave_prefs=write_leave_prefs,
+                            complete=is_state(c.charging, 'complete'), skip_start=skip_start, would_want=would_want,
+                            ready_by=(('%02d:%02d' | format((lbh + (1 if lbm > 30 else 0)) % 24, 0 if lbm > 30 else (30 if lbm > 0 else 0))) if lb_ok else ''))}) %}
+                    {% endfor %}
+            
+                    {% set x = ns.cars['ev1'] %}
+                    {% set pk_kw = states('input_number.evplan_backstop_ev_kw') | float(7.2) %}
+                    {% set enabled = is_state('input_boolean.evplan_handover_enabled', 'on') and is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+                    {% set allowed_now = is_state('binary_sensor.agile_tesla_api_command_allowed', 'on') or not is_state('input_boolean.evplan_handover_respect_lockout', 'on') %}
+                    {% set blocked_tonight = is_state('input_boolean.evplan_ev1_handover_blocked', 'on') %}
+                    {% set go = enabled and allowed_now and not blocked_tonight and nowts < t530 and x.would_want %}
+                    {% set rates = state_attr('sensor.agile_import_rates_projected_feed', 'results') or [] %}
+                    {% set o = namespace(rows=[], left=x.need_night_kwh | float(0), t=[s, (nowts // 1800) * 1800] | max) %}
+                    {% for _ in range(12) %}
+                      {% if go and o.left > 0.05 and o.t < t530 %}
+                        {% set e = ([o.left, pk_kw * 0.5] | min) | round(3) %}
+                        {% set rt = namespace(v=none) %}
+                        {% for r in rates %}
+                          {% if as_timestamp(r.valid_from) <= o.t < as_timestamp(r.valid_to) %}{% set rt.v = r.value_inc_vat | float(0) | round(3) %}{% endif %}
+                        {% endfor %}
+                        {% set o.rows = o.rows + [{'start': o.t | timestamp_local, 'end': (o.t + 1800) | timestamp_local, 'rate': rt.v, 'available_kwh': e, 'normal_kwh': e,
+                              'future_kwh': 0, 'future_selected': false, 'future_schedule': false, 'plunge_kwh': 0, 'plunge_selected': false, 'plunge_top_up': false,
+                              'ev2_selected': false, 'mode': 'overnight_manual', 'source': 'overnight_manual', 'car': 'ev1', 'kw': pk_kw}] %}
+                        {% set o.left = o.left - e %}
+                        {% set o.t = o.t + 1800 %}
+                      {% endif %}
+                    {% endfor %}
+                    {{ dict(active=go, rows=o.rows, kw=pk_kw, need_kwh=x.need_night_kwh, night_target=x.night_target, soc=x.soc, soc_src=x.soc_src, pack=x.pack,
+                            session_start=s, window_end=t530, enabled=enabled, allowed=allowed_now, blocked=blocked_tonight, avail=x.avail, skip_start=x.skip_start,
+                            cap_left_h=x.cap_left_h, cover_kwh=x.cover_kwh, source='evplan_handover_plan numbers (ev1)') | to_json }}
