@@ -1,0 +1,15 @@
+{
+  "domain": "agile_tesla_current",
+  "name": "Agile Tesla Fixed Current",
+  "version": "1.0.0",
+  "documentation": "https://www.home-assistant.io/integrations/tesla_fleet/",
+  "codeowners": [],
+  "integration_type": "service",
+  "iot_class": "cloud_push",
+  "dependencies": [
+    "number"
+  ],
+  "after_dependencies": [
+    "tesla_fleet"
+  ]
+}

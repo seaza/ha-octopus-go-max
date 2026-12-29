@@ -1,0 +1,356 @@
+# HC-42 house-battery cover plan, with the HC-47 early-leave comparison fix
+# (house-battery cover planning).
+# Works out how many cheap half-hours the house battery needs to reach the
+# next overnight window (23:30) above its floor, holds the rest, then
+# requests EV1 slots after 05:30 and before Leave-By so the house can
+# piggyback and avoid day-rate import. The car still reaches its Leave-By
+# SoC. Amps (HC-31) stretch or catch up as needed. 16 A only when both Wall
+# Connectors are active; EV2 is gone so 32 A is available. The shared
+# 6-hour clock is HA's own allowance setting, not an outside-service limit.
+# Plunge / happy-hour paths are left unchanged. A confirmed current
+# half-hour stays latched but is not extended.
+# Rollback: delete this file, restore the three companion packages from the
+# install backup, reload template/automation/script. Never edits iog_* files.
+
+template:
+  - trigger:
+      - trigger: time_pattern
+        minutes: "/1"
+      - trigger: state
+        entity_id:
+          - sensor.agile_battery_slot_plan_feed
+          - sensor.givtcp_your_inverter_serial_soc
+          - sensor.agile_ev_ev1_persistent_battery_soc
+          - input_datetime.evplan_ev1_leave_by
+          - sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_charge_cap_hours
+          - binary_sensor.evplan_amp_shared_charging
+          - binary_sensor.agile_battery_planned_charge_window_active
+          - binary_sensor.agile_battery_ac_charge_slot_verified
+    sensor:
+      - name: EV Plan Battery Cover Plan
+        unique_id: evplan_cover_plan
+        default_entity_id: sensor.evplan_cover_plan
+        icon: mdi:battery-clock-outline
+        state: >-
+          {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+          {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+          {% set p = p if p is mapping else {} %}
+          {% if p.get('plunge_or_happy_hour') %}plunge
+          {% elif p.get('hold_evening') and not p.get('need_now') %}hold
+          {% elif (p.get('evening_slots') | default(0, true) | int(0)) > 0 or (p.get('evening_shortfall_kwh') | default(0, true) | float(0)) > 0 %}evening
+          {% elif (p.get('morning_slots') | default(0, true) | int(0)) > 0 %}morning
+          {% else %}idle{% endif %}
+        attributes:
+          evening_slots: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('evening_slots', 0) | int(0) }}
+          evening_starts: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('evening_starts', []) }}
+          hold_evening: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('hold_evening', false) | bool }}
+          need_now: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('need_now', false) | bool }}
+          morning_slots: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('morning_slots', 0) | int(0) }}
+          morning_starts: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('morning_starts', []) }}
+          overnight_target_pct: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('overnight_target_pct', 100) | float(100) }}
+          morning_ready: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('morning_ready', '') }}
+          amps: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('amps', 32) | int(32) }}
+          amp_reason: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('amp_reason', '') }}
+          car_finishes: >-
+            {% set raw = this.attributes.plan if this is defined and this.attributes is defined else none %}
+            {% set p = raw if raw is mapping else (raw | from_json if raw else {}) %}
+            {% set p = p if p is mapping else {} %}
+            {{ p.get('car_finishes', true) | bool }}
+          plan: >-
+            {%- set nowts = as_timestamp(now()) -%}
+            {%- set cap = 9.523 -%}
+            {%- set soc = states('sensor.givtcp_your_inverter_serial_soc') | float(-1) -%}
+            {%- set energy = (soc / 100.0 * cap) if soc >= 0 else 0 -%}
+            {%- set cutoff = states('number.givtcp_your_inverter_serial_battery_power_cutoff') | float(4) -%}
+            {%- set floor = cutoff / 100.0 * cap -%}
+            {%- set car_soc = states('sensor.agile_ev_ev1_persistent_battery_soc') | float(-1) -%}
+            {%- set pack = states('input_number.evplan_amp_pack_kwh_ev1') | float(60) -%}
+            {%- set lb = states('input_datetime.evplan_ev1_leave_by') -%}
+            {%- set lb_ok = lb not in ['unknown', 'unavailable', 'none', 'None', ''] and (lb | length) >= 5 -%}
+            {%- set leave_ts = as_timestamp(today_at(lb[0:5])) if lb_ok else none -%}{# HC-65: Actual Leave-By input_datetime.evplan_ev1_leave_by; no 11:00 fallback #}
+            {# Upcoming Leave-By: roll to tomorrow only after today's Leave-By has passed. #}
+            {%- if leave_ts is not none and leave_ts <= nowts -%}{%- set leave_ts = leave_ts + 86400 -%}{%- endif -%}
+            {%- set allow = states('input_number.evplan_steer_allowance_min') | float(360) -%}
+            {%- set used = (states('sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_charge_cap_hours') | float(6)) * 60 -%}{# HC-65: Octopus integration cap figure (hours used, noon to noon); unavailable = fully used #}
+            {%- set left_min = [0, allow - used] | max -%}
+            {%- set shared = is_state('binary_sensor.evplan_amp_shared_charging', 'on') -%}
+            {%- set KW_PER_AMP = 0.226 -%}
+            {%- set CHARGE_KW = 2.6 -%}
+            {%- set CHARGE_EFF = 0.953 -%}
+            {%- set DISCHARGE_EFF = 0.871 -%}
+            {%- set cheap_p = 6.5 -%}
+            {%- set cand = as_timestamp(today_at('23:30')) -%}
+            {%- set next_cheap = cand if cand > nowts else cand + 86400 -%}
+            {%- set t0530 = as_timestamp(today_at('05:30')) -%}
+            {# Same-morning 05:30 as Leave-By, even if that 05:30 has already passed.
+               Do not roll to tomorrow's 05:30 just because 05:30 is behind us: that
+               made an 11:00 Leave-By look earlier than 05:30 after 05:30. #}
+            {%- if leave_ts is not none -%}
+              {%- set leave_today = as_timestamp(today_at(lb[0:5])) -%}
+              {%- if leave_ts > leave_today -%}{%- set t0530 = t0530 + 86400 -%}{%- endif -%}
+            {%- else -%}
+              {#- HC-65: Leave-By unreadable: no fixed-time substitute; the same-morning 05:30 is used as is. -#}
+            {%- endif -%}
+            {%- if not lb_ok -%}{%- set ns_note_lb = 'Actual Leave-By unreadable (' ~ lb ~ ')' -%}{%- endif -%}
+            {%- set plunge = false -%}
+            {%- for e in (state_attr('sensor.agile_happy_hours_selector', 'confirmed_happy_hours') or []) -%}
+              {%- set s = as_timestamp(e.start, none) if e.start is defined else none -%}
+              {%- set e2 = as_timestamp(e.end, none) if e.end is defined else none -%}
+              {%- if s is not none and e2 is not none and s <= nowts < e2 -%}{%- set plunge = true -%}{%- endif -%}
+            {%- endfor -%}
+            {%- set ns = namespace(energy=energy, short=0.0, eve=[], eve_n=0, notes=[], cheaper=false) -%}
+            {%- set trace = state_attr('sensor.agile_battery_slot_plan_feed', 'soc_trace') or [] -%}
+            {%- for s in trace if s.start is defined and s.end is defined -%}
+              {%- set st = s.start if (s.start is number) else as_timestamp(s.start, none) -%}
+              {%- set en = s.end if (s.end is number) else as_timestamp(s.end, none) -%}
+              {%- if st is not none and en is not none and en > nowts and st < next_cheap -%}
+                {%- set load = s.load_kwh | float(0) -%}
+                {%- set rate = s.rate | float(99) -%}
+                {%- if rate < cheap_p - 0.05 -%}{%- set ns.cheaper = true -%}{%- endif -%}
+                {#- HC-69: the battery drains by what the battery planner forecasts it discharges in this half-hour (sensor.agile_battery_slot_plan_feed soc_trace expected_discharge_kwh, battery side), not the whole house load: half-hours where the planner has the grid supply the house (grid_to_load_kwh) or a cheap charge slot take nothing off the battery. Never more than the old load / efficiency; attribute missing -> the old figure. -#}
+                {#- HC-102: when the battery hits its floor before 23:30, expected_discharge_kwh drops to 0 and shifts house load to grid_to_load_kwh at day rate; count that day-rate grid_to_load_kwh (battery side) unless it is a cheap slot or Saving Session hold. -#}
+                {%- set sess_hold = s.session_hold | default(false) | bool -%}
+                {%- set g2l = (s.grid_to_load_kwh | float(0)) if s.grid_to_load_kwh is defined else 0.0 -%}
+                {%- set unmet = (g2l / DISCHARGE_EFF) if (rate > cheap_p + 0.05 and not sess_hold) else 0.0 -%}
+                {%- set dc = [load / DISCHARGE_EFF, (s.expected_discharge_kwh | float(load / DISCHARGE_EFF)) + unmet] | min if s.expected_discharge_kwh is defined else load / DISCHARGE_EFF -%}
+                {#- HC-93b: the battery also charges where the planner itself plans it (sensor.agile_battery_slot_plan_feed soc_trace expected_charge_kwh, battery side: granted
+                     Octopus bonus dispatches, Happy Hours, solar). Before this, the planner's extra evening discharge that this charge pays for was counted (HC-69) but the charge
+                     was not, so the shortfall jumped by about an hour of charge each time a slot was granted and still included the charge the rest of the granted slot would add.
+                     The current half-hour only adds the part still to come (live SoC already holds the part done). Not capped below the battery size. -#}
+                {%- set ch_part = ((en - nowts) / (en - st)) if (st < nowts and en > st) else 1 -%}
+                {%- set ch = ((s.expected_charge_kwh | float(0)) * ([[ch_part, 0] | max, 1] | min)) if s.expected_charge_kwh is defined else 0 -%}
+                {%- if ch > 0 -%}{%- set ns.energy = [cap, ns.energy + ch] | min -%}{%- endif -%}
+                {%- if ns.energy - dc < floor - 1e-9 -%}
+                  {%- set need = (floor - (ns.energy - dc)) -%}
+                  {%- set stored = CHARGE_KW * 0.5 * CHARGE_EFF -%}
+                  {%- set ns.short = ns.short + need -%}
+                  {%- if rate <= cheap_p + 0.05 -%}
+                    {%- set ns.eve = ns.eve + [(st | timestamp_custom('%H:%M'))] -%}
+                    {%- set ns.eve_n = ns.eve_n + 1 -%}
+                    {%- set ns.energy = [cap, ns.energy + stored - dc] | min -%}
+                  {%- else -%}
+                    {%- set ns.energy = [floor, ns.energy - dc] | max -%}
+                  {%- endif -%}
+                {%- else -%}
+                  {%- set ns.energy = ns.energy - dc -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- if ns.eve_n == 0 and ns.short <= 0.05 -%}
+              {%- set ns.notes = ns.notes + ['house battery covers until 23:30 above the floor; hold evening fill'] -%}
+            {%- elif ns.eve_n == 0 -%}
+              {%- set ns.notes = ns.notes + ['evening shortfall ' ~ (ns.short | round(1)) ~ ' kWh to 23:30; no half-hour is granted yet, evening slots are claimed through Ready-By'] -%}
+            {%- endif -%}
+            {%- set early = leave_ts is not none and leave_ts <= t0530 -%}
+            {%- set hh_ts = (nowts // 1800) * 1800 -%}
+            {%- set hh_lbl = hh_ts | timestamp_custom('%H:%M') -%}
+            {%- set latched = is_state('binary_sensor.agile_battery_planned_charge_window_active', 'on')
+                              or is_state('binary_sensor.agile_battery_ac_charge_slot_verified', 'on') -%}
+            {%- set need_now = hh_lbl in ns.eve -%}
+            {%- if latched and ns.eve_n == 0 and not plunge and not ns.cheaper -%}
+              {%- set need_now = true -%}
+              {%- set ns.notes = ns.notes + ['confirmed half-hour latched; no further evening extension unless cover needs it'] -%}
+            {%- endif -%}
+            {#- HC-67: car need to EV1' leave target (input_number.evplan_ev1_leave_target), not 100. Unreadable target -> 80, the same fallback as steering's facts (open question). -#}
+            {%- set car_ltgt = states('input_number.evplan_ev1_leave_target') | float(80) -%}
+            {%- set car_need = 0.0 if car_soc < 0 else ([0, car_ltgt - car_soc] | max) / 100.0 * pack -%}
+            {%- set m_starts = [] -%}
+            {%- set m_n = 0 -%}
+            {%- set amps = 32 -%}
+            {%- set amp_reason = 'full rate' -%}
+            {%- set overnight_tgt = 100 -%}
+            {%- set m_ready = '05:30' -%}
+            {%- set fill = 0.0 -%}
+            {%- set saved = 0.0 -%}
+            {%- set finishes = true -%}
+            {%- set tonight_amps = 32 -%}
+            {%- set tonight_amp_reason = '' -%}
+            {%- if plunge or ns.cheaper -%}
+              {%- set ns.notes = ['plunge or cheaper-than-overnight window; cover hold not applied'] + ns.notes -%}
+            {%- elif early -%}
+              {%- set ns.notes = ns.notes + ['Leave-By is at or before 05:30; night-hold, no morning request'] -%}
+              {%- set amp_reason = 'night-hold: full rate overnight' -%}
+              {#- HC-72 (10 Dec): the early branch used to keep the default tonight_amps = 32, so the evening was never stretched and amp steering was overridden at 32 A.
+                   Now it makes the same evening-stretch decision as the Leave-By-after-05:30 branch (the HC-65 rule: evening shortfall and cap left), except that the
+                   default hands the evening back to amp steering's own calculation (tonight_amps 0 = no override).
+                   SWITCH EARLY_FIXED_8A: false = steering's own amps (default). true = the late-branch fixed 8 A while the house battery is short before 23:30 and cap is left.
+                   Overnight (23:30-05:30) charging is not planned here: the handover starts it only if the live SoC is still under target at 23:30. -#}
+              {%- set EARLY_FIXED_8A = false -%}
+              {%- set granted_left = ((hh_ts + 1800 - nowts) / 60) if latched else 0 -%}
+              {%- set ev_left = [0, left_min - (ns.eve_n * 30) - granted_left] | max -%}
+              {%- if EARLY_FIXED_8A and ns.short > 0.05 and ev_left > 0 -%}
+                {%- set tonight_amps = 8 -%}
+                {%- set tonight_amp_reason = 'early Leave-By: 8 A keeps car need unfilled so more evening slots before 23:30 are granted (evening shortfall ' ~ (ns.short | round(1)) ~ ' kWh, cap left ' ~ (ev_left | int) ~ ' min)' -%}
+              {%- else -%}
+                {%- set tonight_amps = 0 -%}
+                {%- set tonight_amp_reason = '' -%}
+              {%- endif -%}
+              {%- set ns.notes = ns.notes + ['early Leave-By evening amps: ' ~ ('fixed 8 A (switch on)' if tonight_amps == 8 else 'amp steering sets its own amps (fixed-8 A switch ' ~ ('on, no evening shortfall or no cap left' if EARLY_FIXED_8A else 'off') ~ ')')] -%}
+            {%- else -%}
+              {%- set e05 = t0530 -%}
+              {%- set leave_use = leave_ts if leave_ts is not none else e05 -%}{# HC-65: no 11:00 substitute (was 05:30 + 5.5 h) #}
+              {%- set max_m = ((leave_use - e05) / 1800) | int -%}
+              {%- if max_m < 0 -%}{%- set max_m = 0 -%}{%- endif -%}
+              {%- set granted_left = ((hh_ts + 1800 - nowts) / 60) if latched else 0 -%}
+              {%- set ev_left = [0, left_min - (ns.eve_n * 30) - granted_left] | max -%}
+              {%- set allow_m = (ev_left / 30) | int -%}
+              {%- set want = [max_m, allow_m] | min -%}
+              {%- set allm = namespace(items=[], load_m=0.0) -%}
+              {%- for s in trace if s.start is defined -%}
+                {%- set st = s.start if (s.start is number) else as_timestamp(s.start, none) -%}
+                {%- if st is not none and st >= e05 and st < leave_use -%}
+                  {%- set allm.items = allm.items + [dict(start=st, label=(st | timestamp_custom('%H:%M')), load=(s.load_kwh | float(0)))] -%}
+                  {%- set allm.load_m = allm.load_m + (s.load_kwh | float(0)) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {# Smallest late block (ending at Leave-By) that brings the pack back to full. #}
+              {%- set pick = namespace(best_k=0, best_e=0.0) -%}
+              {%- set tot = allm.items | length -%}
+              {# HC-65: no default morning battery charge. The overnight charge leaves the battery full; a morning block is only picked when, with no charge at all,
+                   the battery would fall to its floor before Leave-By (live SoC trace). #}
+              {%- set nc = namespace(e=cap, low=false) -%}
+              {%- for it in allm.items -%}
+                {%- set nc.e = nc.e - (it.load / DISCHARGE_EFF) -%}
+                {%- if nc.e < floor - 1e-9 -%}{%- set nc.low = true -%}{%- endif -%}
+              {%- endfor -%}
+              {%- set lim = ([tot, want] | min) if nc.low else 0 -%}
+              {%- for k in range(1, lim + 1) -%}
+                {%- set sim = namespace(e=cap) -%}
+                {%- for it in allm.items -%}
+                  {%- if loop.index0 >= (tot - k) -%}
+                    {%- set sim.e = [cap, sim.e + CHARGE_KW * 0.5 * CHARGE_EFF] | min -%}
+                  {%- else -%}
+                    {%- set sim.e = [floor, sim.e - (it.load / DISCHARGE_EFF)] | max -%}
+                  {%- endif -%}
+                {%- endfor -%}
+                {%- if sim.e + 0.02 >= cap and pick.best_k == 0 -%}
+                  {%- set pick.best_k = k -%}
+                  {%- set pick.best_e = sim.e -%}
+                {%- elif pick.best_k == 0 and sim.e > pick.best_e -%}
+                  {%- set pick.best_k = k -%}
+                  {%- set pick.best_e = sim.e -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set m_n = pick.best_k -%}
+              {%- set m_starts = allm.items[-m_n:] | map(attribute='label') | list if m_n > 0 else [] -%}
+              {%- set cap_a = 16 if shared else 32 -%}
+              {%- set max_can = [tot, want] | min -%}
+              {%- set max_morn_kwh = m_n * 0.5 * cap_a * KW_PER_AMP -%}
+              {# HC-65: the morning no longer reserves cap for the car. Car slots after 05:30 are chosen by Ready-By steering on cost (and Leave-By); morning battery slots above come only from a predicted battery shortfall. #}
+              {%- if m_n > 0 -%}
+                {%- set m_ready = (allm.items[-1].start + 1800) | timestamp_custom('%H:%M') -%}
+              {%- else -%}
+                {%- set m_ready = leave_use | timestamp_custom('%H:%M') -%}
+              {%- endif -%}
+              {%- if want < max_m and ev_left < max_m * 30 and m_n == want -%}
+                {%- set ns.notes = ns.notes + ['morning slots capped to ' ~ m_n ~ ' by HA shared clock (' ~ (ev_left | int) ~ ' min left; the meter counts dispatch minutes, not kWh)'] -%}
+              {%- endif -%}
+              {%- set ns.notes = ns.notes + ['HA clock counts dispatch minutes while the car draws above 0.2 kW; amps do not change how fast the clock is used'] -%}
+              {# HC-65: low amps only to leave car need unfilled so further evening (before 23:30) slots get granted; none when there is no evening shortfall or no cap left. #}
+              {%- if ns.short > 0.05 and ev_left > 0 -%}
+                {%- set tonight_amps = 8 -%}
+                {%- set tonight_amp_reason = 'low amps keep car need unfilled so more evening slots before 23:30 are granted (evening shortfall ' ~ (ns.short | round(1)) ~ ' kWh, cap left ' ~ (ev_left | int) ~ ' min)' -%}
+              {%- else -%}
+                {%- set tonight_amps = 0 -%}
+                {%- set tonight_amp_reason = '' -%}
+              {%- endif -%}
+              {%- if m_n > 0 and car_need > 0 -%}
+                {%- set hours = m_n * 0.5 -%}
+                {%- set raw = (car_need / hours / KW_PER_AMP) | round(0, 'ceil') | int -%}
+                {%- set cap_a = 16 if shared else 32 -%}
+                {%- set amps = [cap_a, [8, raw] | max] | min -%}
+                {%- if raw > cap_a -%}
+                  {%- set amp_reason = 'catch up at full rate so the car still meets Leave-By' -%}
+                {%- else -%}
+                  {%- set amp_reason = 'size ' ~ amps ~ ' A so the car spans ' ~ m_n ~ ' house-battery half-hours' -%}
+                {%- endif -%}
+                {%- set leftover = m_n * 0.5 * amps * KW_PER_AMP -%}
+                {%- if leftover > car_need -%}{%- set leftover = car_need -%}{%- endif -%}
+                {# Smart charging is off 23:30-05:30. Do not place car kWh overnight. #}
+                {%- set overnight_kwh = 0 -%}
+                {%- set overnight_tgt = [0, [100, (car_soc if car_soc >= 0 else 0)] | min] | max -%}
+                {%- set still = [0, car_need - leftover] | max -%}
+                {%- if still > 0.05 -%}
+                  {%- set ev_needed = ((still / ( (16 if shared else 32) * KW_PER_AMP * 0.5 )) | round(0, 'ceil') | int) -%}
+                  {%- set t2330 = as_timestamp(today_at('23:30')) -%}
+                  {%- if t2330 <= nowts -%}{%- set t2330 = t2330 + 86400 -%}{%- endif -%}
+                  {%- set added = namespace(n=0) -%}
+                  {%- for s in trace if s.start is defined and added.n < ev_needed -%}
+                    {%- set st2 = s.start if (s.start is number) else as_timestamp(s.start, none) -%}
+                    {%- set rate2 = s.rate | float(99) -%}
+                    {%- if st2 is not none and st2 >= nowts and st2 < t2330 and rate2 <= cheap_p + 0.05 and (st2 | timestamp_custom('%H:%M')) not in ns.eve -%}
+                      {%- set ns.eve = ns.eve + [(st2 | timestamp_custom('%H:%M'))] -%}
+                      {%- set ns.eve_n = ns.eve_n + 1 -%}
+                      {%- set added.n = added.n + 1 -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {%- if added.n > 0 -%}
+                    {%- set ns.notes = ns.notes + ['smart charging is off 23:30-05:30; added ' ~ added.n ~ ' evening slot(s) so the car can still reach Leave-By after 05:30'] -%}
+                  {%- endif -%}
+                {%- endif -%}
+                {%- set finishes = (leftover + (ns.eve_n * 0.5 * (16 if shared else 32) * KW_PER_AMP) + 0.05 >= car_need) or (leftover + 0.05 >= car_need) -%}
+                {%- if need_now or latched -%}
+                  {%- if ns.short > 0.05 and ev_left > 0 -%}
+                    {%- set tonight_amps = 8 -%}
+                    {%- set tonight_amp_reason = '8 A in the already-granted slot: lower amps keep car need unfilled so more evening slots before 23:30 are granted (evening shortfall ' ~ (ns.short | round(1)) ~ ' kWh, cap left ' ~ (ev_left | int) ~ ' min)' -%}
+                  {%- else -%}
+                    {%- set tonight_amps = 0 -%}
+                    {%- set tonight_amp_reason = '' -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+              {%- if not plunge and not ns.cheaper -%}
+                {%- set overnight_tgt = [0, [100, (car_soc if car_soc >= 0 else 0)] | min] | max -%}
+                {%- set ns.notes = ns.notes + ['smart charging is off 23:30-05:30; no Octopus overnight car charge; house battery still fills'] -%}
+              {%- endif -%}
+              {%- set fill = [CHARGE_KW * 0.5 * CHARGE_EFF * m_n, cap] | min -%}
+              {%- set saved = allm.load_m -%}
+            {%- endif -%}
+            {{ {'evening_slots': ns.eve_n, 'evening_starts': ns.eve, 'hold_evening': (ns.eve_n == 0 and not plunge and not ns.cheaper),
+                'need_now': need_now, 'morning_slots': m_n, 'morning_starts': m_starts,
+                'overnight_target_pct': overnight_tgt, 'morning_ready': m_ready, 'amps': amps,
+                'amp_reason': amp_reason, 'car_finishes': finishes, 'evening_shortfall_kwh': (ns.short | round(3)),
+                'morning_fill_kwh': (fill | round(3)), 'import_saved_kwh': (saved | round(3)),
+                'tonight_amps': tonight_amps, 'tonight_amp_reason': tonight_amp_reason,
+                'clock_reserved_min': 0,
+                'notes': (ns.notes + [ns_note_lb] if not lb_ok else ns.notes), 'plunge_or_happy_hour': (plunge or ns.cheaper)} | tojson }}

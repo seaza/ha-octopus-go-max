@@ -1,0 +1,85 @@
+add_charge_schedule:
+  name: Add one-time charge schedule
+  description: Push a (one-time) charge schedule at home to the car through the existing signed Tesla Fleet connection. Uses a fixed per-car schedule id so it can be removed exactly.
+  fields:
+    vehicle:
+      required: true
+      selector:
+        select:
+          options: [ev1, ev2]
+    start_time:
+      required: true
+      example: "23:30"
+      selector:
+        time:
+    end_time:
+      required: true
+      example: "05:27"
+      selector:
+        time:
+    one_time:
+      default: true
+      selector:
+        boolean:
+    schedule_id:
+      selector:
+        number:
+          min: 1
+          max: 999999999
+          mode: box
+    days_of_week:
+      description: Bitmask (Sun=1, Mon=2 ... Sat=64) or names; default = today.
+      selector:
+        text:
+    name:
+      default: EV plan backstop
+      selector:
+        text:
+    validate_only:
+      default: false
+      selector:
+        boolean:
+remove_charge_schedule:
+  name: Remove charge schedule
+  description: Remove one charge schedule by id (default = this plan's fixed id for the car).
+  fields:
+    vehicle:
+      required: true
+      selector:
+        select:
+          options: [ev1, ev2]
+    schedule_id:
+      selector:
+        number:
+          min: 1
+          max: 999999999
+          mode: box
+    validate_only:
+      default: false
+      selector:
+        boolean:
+batch_remove_charge_schedules:
+  name: Remove all charge schedules at a location type
+  description: Fallback - removes every charge schedule of the car at home (and optionally work / other).
+  fields:
+    vehicle:
+      required: true
+      selector:
+        select:
+          options: [ev1, ev2]
+    home:
+      default: true
+      selector:
+        boolean:
+    work:
+      default: false
+      selector:
+        boolean:
+    other:
+      default: false
+      selector:
+        boolean:
+    validate_only:
+      default: false
+      selector:
+        boolean:

@@ -1,0 +1,9 @@
+{
+  "domain": "octopus_billing_reconciliation",
+  "name": "Octopus Billing Reconciliation",
+  "after_dependencies": ["recorder"],
+  "codeowners": [],
+  "documentation": "https://developer.oegb-kraken.energy/graphql/",
+  "iot_class": "cloud_polling",
+  "version": "1.0.0"
+}

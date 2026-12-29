@@ -1,0 +1,552 @@
+# EV plan v2 - Phase 1: immediate battery arming in confirmed Go Max bonus slots + day-rate 4% floor counter.
+# maintainer, built offline 26-27 Nov 2026. NOT DEPLOYED. Additive package only: no existing file is edited.
+#
+# Why (HC-12, 26 Nov 15:30-16:00 GMT): the battery planner already fills a CONFIRMED current bonus half-hour to target
+# (agile_battery_slot_plan.py policy iog_go_max_confirmed_current_bonus_fill_to_target_v1), and the controller arms
+# GivTCP slot 1 from that plan (and releases the 0 W hold at cutoff via binary_sensor.agile_battery_ac_charge_slot_verified,
+# exactly as at 16:03). But nothing asks for a fresh plan when binary_sensor.iog_battery_charge_eligible turns on, so the
+# slot waits for the next scheduled generation (15:51 plan used a 15:49:13 snapshot; next plan 16:00:34 = slot over).
+# This package requests ONE coordinated plan generation (shell_command.agile_generation_request, the same request the
+# existing hot-water/battery automations use) the moment a bonus half-hour is confirmed and the battery is below target,
+# and re-requests at most twice more in that half-hour if the slot is still not armed. It never writes to the inverter,
+# cars or Octopus itself; the existing planner/controller does the arming with all their existing safety rules.
+# Reads only Go Max (iog_*) entities; never edits Go Max files.
+# HC-22 (27 Nov 20:30-21:00 GMT): Phase 1 did request a plan at 20:33:24, but the
+# coordinator dropped same-hash requests and the in-flight ev_input run (started
+# 20:30:57, snapshot eligible=off / 38.95p) committed at 20:34:13 without this
+# slot. Charging only started at 20:38:13 after a later import_prices run saw
+# 6.5p. binary_sensor.evplan_bonus_charge_window_now lets the existing
+# controller arm the current confirmed half-hour immediately; it turns off at
+# the half-hour end or when eligibility drops, so charge cannot stick past it.
+# HC-30 (28 Nov 2026 14:50-15:01 GMT, "it should have written the new plan"): Octopus extended EV1' SMART dispatch to
+# 16:00 at 14:50:18, but the single-flight generation in flight (inputs as_of 14:48:48) committed a plan without 15:00-16:00
+# at 14:52:04, and the next plan (as_of 14:52:47) only published at 14:55:55. Fix: the live import feed's dispatch overlay
+# is authoritative for "this whole contiguous dispatch is cheap", so sensor.evplan_dispatch_chain reads it directly (no
+# planner latency) and the bonus window now spans the whole chain (end_option 16:00, not 15:00), and bridges the 60 s
+# half-hour re-confirmation (iog eligible drops for ~60 s at every :00/:30 while the car keeps drawing).
+# Reads Go Max (iog_*) entities only; never edits Go Max files.
+# HC-42: when sensor.evplan_cover_plan is available, arm only the half-hours the
+# house battery actually needs to reach 23:30 above its floor (need_now / evening_starts).
+# A confirmed current half-hour stays latched but the window is not extended along
+# the dispatch chain. Plunge / happy-hour (cover state 'plunge') is unchanged.
+# HC-63 (8 Dec 2026): a Go Max dispatch granted to a car (sensor.evplan_dispatch_chain lists it for the current half-hour)
+# arms the window and arm-needed sensors straight away, without waiting for the cover plan's need_now / evening_starts,
+# and the window / label / end_option span the whole dispatch chain even when the cover plan says hold_evening.
+# Everything else (Go Max tariff, night exclusion, eligibility or boundary bridge, SoC below target, >=1 min left, plunge) is unchanged.
+# HC-71 (8 Dec 2026): binary_sensor.evplan_bonus_prearm_window (below) lets the battery window be programmed ahead of a granted bonus half-hour.
+# Rollback: delete this file, ha core check, reload input_boolean/input_datetime/input_number/input_text/template/automation
+# Everything here (incl. the floor-hours counters) is reload-removable: no restart needed to deploy or roll back.
+
+input_boolean:
+  evplan_bonus_arm_enabled:
+    name: EV Plan - Phase 1 immediate bonus battery arming
+    icon: mdi:battery-charging-high
+  evplan_floor_alert_enabled:
+    name: EV Plan - Phase 1 day-rate battery floor alert
+    icon: mdi:battery-alert-variant-outline
+  evplan_bonus_arm_defaults_applied:
+    name: EV Plan - Phase 1 defaults applied
+
+input_number:
+  evplan_bonus_arm_min_left_min:
+    name: EV Plan - Phase 1 minimum minutes left in the half-hour to request a plan
+    min: 1
+    max: 20
+    step: 1
+    unit_of_measurement: min
+    mode: box
+  evplan_bonus_arm_retry_min:
+    name: EV Plan - Phase 1 minutes between re-requests
+    min: 2
+    max: 15
+    step: 1
+    unit_of_measurement: min
+    mode: box
+  evplan_bonus_arm_requests_hh:
+    name: EV Plan - Phase 1 requests made this half-hour
+    min: 0
+    max: 10
+    step: 1
+    mode: box
+
+input_text:
+  evplan_bonus_arm_hh_key:
+    name: EV Plan - Phase 1 half-hour key of the request counter
+    max: 20
+  evplan_bonus_arm_last_reason:
+    name: EV Plan - Phase 1 last action
+    max: 255
+
+input_datetime:
+  evplan_bonus_arm_last_request:
+    name: EV Plan - Phase 1 last plan request
+    has_date: true
+    has_time: true
+  evplan_floor_last_alert:
+    name: EV Plan - Phase 1 last floor alert
+    has_date: true
+    has_time: true
+
+template:
+  - sensor:
+      - name: EV Plan Dispatch Chain
+        unique_id: evplan_dispatch_chain
+        default_entity_id: sensor.evplan_dispatch_chain
+        icon: mdi:ev-station
+        # End timestamp (0 = none) of the contiguous run of Octopus SMART planned-dispatch half-hours that starts at the
+        # CURRENT half-hour, read straight from the live import feed (rows tariff_band dispatch_overlay, or the current
+        # row while it is still day_dispatch_unconfirmed). Independent of the planner, so a dispatch Octopus adds or
+        # extends is visible within one feed refresh (<= ~25 s), not after the next 3.5 min generation.
+        state: >-
+          {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+          {% set ns = namespace(end=0, cur=false, stop=false) %}
+          {% for r in (state_attr('sensor.agile_import_rates_projected_feed', 'results') or []) %}
+            {% if not ns.stop %}
+              {% set s = as_timestamp(r.get('valid_from'), 0) %}
+              {% set e = as_timestamp(r.get('valid_to'), 0) %}
+              {% set planned = r.get('dispatch_planned', false) %}
+              {% set band = r.get('tariff_band', '') %}
+              {% if not ns.cur %}
+                {% if s <= hh_ts < e and planned and band in ['dispatch_overlay', 'day_dispatch_unconfirmed'] %}
+                  {% set ns.cur = true %}{% set ns.end = e %}
+                {% endif %}
+              {% elif s == ns.end and planned and band == 'dispatch_overlay' %}
+                {% set ns.end = e %}
+              {% elif s >= ns.end %}
+                {% set ns.stop = true %}
+              {% endif %}
+            {% endif %}
+          {% endfor %}
+          {{ ns.end if ns.cur else 0 }}
+        attributes:
+          cars: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set ns = namespace(cars=[]) %}
+            {% for r in (state_attr('sensor.agile_import_rates_projected_feed', 'results') or []) %}
+              {% if as_timestamp(r.get('valid_from'), 0) <= hh_ts < as_timestamp(r.get('valid_to'), 0) and r.get('dispatch_planned', false) %}
+                {% set ns.cars = r.get('dispatch_cars', []) %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.cars }}
+          half_hours: >-
+            {% set e = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {{ ((e - hh_ts) / 1800) | round(0) | int if e > hh_ts else 0 }}
+  - binary_sensor:
+      - name: EV Plan Bonus Arm Needed
+        unique_id: evplan_bonus_arm_needed
+        default_entity_id: binary_sensor.evplan_bonus_arm_needed
+        icon: mdi:battery-arrow-up
+        # Go Max, daytime (night 23:30-05:30 is planned by the planner anyway), a CONFIRMED bonus half-hour
+        # (Go Max eligibility already includes price + fuse headroom + allowance proof), battery below the planner's
+        # dynamic target, the controller has NOT armed this half-hour, and enough of the half-hour is left.
+        state: >-
+          {% set t = now() %}{% set m = t.hour * 60 + t.minute %}
+          {% set night = m >= 1410 or m < 330 %}
+          {% set left = 30 - (t.minute % 30) - (t.second / 60) %}
+          {% set soc = states('sensor.givtcp_your_inverter_serial_soc') | float(-1) %}
+          {% set tgt = states('sensor.agile_battery_dynamic_target_soc') | float(100) %}
+          {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+          {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+          {% set cov_ok = states('sensor.evplan_cover_plan') not in ['unknown', 'unavailable', 'none', 'None', ''] %}
+          {% set _hh = (as_timestamp(t) // 1800) * 1800 %}
+          {% set _cars = state_attr('sensor.evplan_dispatch_chain', 'cars') or [] %}
+          {% set granted = (('ev1' in _cars) or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in _cars))
+                           and (states('sensor.evplan_dispatch_chain') | float(0)) > _hh %}
+          {% set cover_allows = (not cov_ok) or (cov.get('plunge_or_happy_hour') | default(false) | bool) or (cov.get('need_now') | default(false) | bool) or granted %}
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and not night
+             and is_state('binary_sensor.iog_battery_charge_eligible', 'on')
+             and is_state('binary_sensor.agile_battery_planned_charge_window_active', 'off')
+             and 0 <= soc < (tgt - 1)
+             and left >= (states('input_number.evplan_bonus_arm_min_left_min') | float(4))
+             and cover_allows }}
+        attributes:
+          minutes_left: "{{ (30 - (now().minute % 30) - (now().second / 60)) | round(1) }}"
+          soc: "{{ states('sensor.givtcp_your_inverter_serial_soc') }}"
+          target: "{{ states('sensor.agile_battery_dynamic_target_soc') }}"
+      - name: EV Plan Bonus Charge Window Now
+        unique_id: evplan_bonus_charge_window_now
+        default_entity_id: binary_sensor.evplan_bonus_charge_window_now
+        icon: mdi:battery-charging-outline
+        # Live confirmed daytime Go Max bonus half-hour, even if the latest
+        # joint plan has not selected it yet. Independent of planned_charge_window_active
+        # so the controller can arm immediately (HC-22). Off at night, when
+        # eligibility drops, when the battery is at target, or when <1 min remains.
+        # HC-30: (1) end/end_option/label span the WHOLE contiguous dispatch chain (sensor.evplan_dispatch_chain),
+        # so an extended dispatch is armed to its real end, not to the half-hour end; (2) boundary bridge: for the
+        # first 75 s of a half-hour the window stays on while Go Max eligibility re-confirms (60 s debounce), but only
+        # if it was on at the end of the previous half-hour, the current half-hour is a planned dispatch row in the
+        # live feed, and a dispatched car is drawing right now. No bridge at night, at target, or when the car stops.
+        state: >-
+          {% set t = now() %}{% set m = t.hour * 60 + t.minute %}
+          {% set night = m >= 1410 or m < 330 %}
+          {% set hh_ts = (as_timestamp(t) // 1800) * 1800 %}
+          {% set into = as_timestamp(t) - hh_ts %}
+          {% set left = 30 - (t.minute % 30) - (t.second / 60) %}
+          {% set soc = states('sensor.givtcp_your_inverter_serial_soc') | float(-1) %}
+          {% set tgt = states('sensor.agile_battery_dynamic_target_soc') | float(100) %}
+          {% set chain_end = states('sensor.evplan_dispatch_chain') | float(0) %}
+          {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+          {% set cars = state_attr('sensor.evplan_dispatch_chain', 'cars') or [] %}
+          {% set drawing = ('ev1' in cars and (state_attr('binary_sensor.iog_ev_drawing_now', 'ev1_kw') | float(0)) >= thr)
+                           or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in cars and (state_attr('binary_sensor.iog_ev_drawing_now', 'ev2_kw') | float(0)) >= thr) %}
+          {% set eligible = is_state('binary_sensor.iog_battery_charge_eligible', 'on') %}
+          {% set was_on = this is defined and this is not none and this.state == 'on' %}
+          {% set granted = (('ev1' in cars) or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in cars)) and chain_end > hh_ts %}
+          {% set bridge = (not eligible) and was_on and into < 75 and chain_end > hh_ts and drawing %}
+          {# HC-63b (User 8 Dec 16:33/16:34): a granted dispatch chain that runs on through this half-hour keeps the window on
+             across the boundary while Go Max eligibility re-confirms, whether or not the car is drawing and with no 75 s limit.
+             It ends when the chain ends: once the current half-hour is no longer in the chain, granted is false. #}
+          {% set chain_bridge = (not eligible) and was_on and granted %}
+          {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+          {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+          {% set cov_ok = states('sensor.evplan_cover_plan') not in ['unknown', 'unavailable', 'none', 'None', ''] %}
+          {% set hh_lbl = hh_ts | timestamp_custom('%H:%M') %}
+          {% set eve = cov.get('evening_starts') or [] %}
+          {% set plunge = cov.get('plunge_or_happy_hour') | bool(false) %}
+          {% set need_now = cov.get('need_now') | bool(false) %}
+          {% set hold = cov.get('hold_evening') | bool(false) %}
+          {% set cover_allows = (not cov_ok) or plunge or need_now or (hh_lbl in eve) or granted %}
+          {% set extend_chain = (not cov_ok) or plunge or (not hold) or granted %}
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and not night
+             and (eligible or bridge or chain_bridge)
+             and 0 <= soc < (tgt - 1)
+             and (left >= 1 or granted or (extend_chain and chain_end > hh_ts + 1800))
+             and cover_allows }}
+        attributes:
+          minutes_left: "{{ (30 - (now().minute % 30) - (now().second / 60)) | round(1) }}"
+          soc: "{{ states('sensor.givtcp_your_inverter_serial_soc') }}"
+          target: "{{ states('sensor.agile_battery_dynamic_target_soc') }}"
+          bridged: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {{ not is_state('binary_sensor.iog_battery_charge_eligible', 'on')
+               and (as_timestamp(now()) - hh_ts) < 75 }}
+          chain_end: "{{ states('sensor.evplan_dispatch_chain') | float(0) }}"
+          start_option: "{{ now().strftime('%H:') ~ ('00:00' if now().minute < 30 else '30:00') }}"
+          end_option: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set ce = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+            {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+            {% set granted = (('ev1' in (state_attr('sensor.evplan_dispatch_chain', 'cars') or [])) or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in (state_attr('sensor.evplan_dispatch_chain', 'cars') or []))) and ce > hh_ts %}
+            {% set hold = cov.get('hold_evening') | bool(false)
+                          and not (cov.get('plunge_or_happy_hour') | bool(false))
+                          and not granted %}
+            {% set end = hh_ts + 1800 if hold else (ce if ce > hh_ts + 1800 else hh_ts + 1800) %}
+            {{ end | timestamp_custom('%H:%M:%S') }}
+          start: >-
+            {{ (as_timestamp(now()) // 1800) * 1800 }}
+          end: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set ce = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+            {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+            {% set granted = (('ev1' in (state_attr('sensor.evplan_dispatch_chain', 'cars') or [])) or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in (state_attr('sensor.evplan_dispatch_chain', 'cars') or []))) and ce > hh_ts %}
+            {% set hold = cov.get('hold_evening') | bool(false)
+                          and not (cov.get('plunge_or_happy_hour') | bool(false))
+                          and not granted %}
+            {{ hh_ts + 1800 if hold else (ce if ce > hh_ts + 1800 else hh_ts + 1800) }}
+          label: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set ce = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+            {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+            {% set granted = (('ev1' in (state_attr('sensor.evplan_dispatch_chain', 'cars') or [])) or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in (state_attr('sensor.evplan_dispatch_chain', 'cars') or []))) and ce > hh_ts %}
+            {% set hold = cov.get('hold_evening') | bool(false)
+                          and not (cov.get('plunge_or_happy_hour') | bool(false))
+                          and not granted %}
+            {% set end = hh_ts + 1800 if hold else (ce if ce > hh_ts + 1800 else hh_ts + 1800) %}
+            {{ hh_ts | timestamp_custom('%a %H:%M') }}-{{ end | timestamp_custom('%H:%M') }}
+      - name: EV Plan Bonus Prearm Window
+        unique_id: evplan_bonus_prearm_window
+        default_entity_id: binary_sensor.evplan_bonus_prearm_window
+        icon: mdi:battery-clock-outline
+        # HC-71 (User 8 Dec 21:02 "the battery starts at the correct time and ends at the correct time"; 21:40 "I don't want a wait.
+        # If the car doesn't confirm charging stop the battery. If the car starts charging restart the battery. If the car is confirmed
+        # it can continue for the whole slot.")
+        # On from 300 s before a half-hour that Octopus has granted to a car (live import feed row: dispatch_planned + dispatch_overlay +
+        # the car in dispatch_cars + allowance_used_h_at_start in [0,6)), and through that granted half-hour / chain for as long as the
+        # car is not yet confirmed (iog_battery_charge_eligible off). No timer. While on, the window list gets one extra window (slot or
+        # chain start to the end of the contiguous granted chain), so the controller loads the inverter slot times AHEAD in one write.
+        # Attribute hold = the granted car is not drawing (Wall Connector / charger power below iog_ev_draw_confirm_kw). While hold is
+        # true the controller keeps the charge schedule OFF (stop); when the car draws, hold goes false and the schedule is switched ON
+        # (only the enable toggle, the times are already loaded). Tonight no signal showed the car starting before it actually drew
+        # (Tesla charging state lags 6-7 min, Wall Connector status flips to charging at the same second as the power), so draw is the signal.
+        # Once the car is confirmed, evplan_bonus_charge_window_now (unchanged) takes over and the battery runs for the whole slot / chain.
+        # Never writes anything itself. Not at night (23:30-05:30), at target, without headroom, with a stale feed, or when the granted
+        # chain already covers the next half-hour while window_now is on.
+        state: >-
+          {% set lead = 300 %}
+          {% set now_ts = as_timestamp(now()) %}
+          {% set hh_ts = (now_ts // 1800) * 1800 %}
+          {% set into = now_ts - hh_ts %}
+          {% set cur_end = states('sensor.evplan_dispatch_chain') | float(0) %}
+          {% set cur_cars = state_attr('sensor.evplan_dispatch_chain', 'cars') or [] %}
+          {% set cur_granted = cur_end > hh_ts and (('ev1' in cur_cars) or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in cur_cars)) %}
+          {% set eligible = is_state('binary_sensor.iog_battery_charge_eligible', 'on') %}
+          {% set soc = states('sensor.givtcp_your_inverter_serial_soc') | float(-1) %}
+          {% set tgt = states('sensor.agile_battery_dynamic_target_soc') | float(100) %}
+          {% set generated = as_timestamp(state_attr('sensor.agile_import_rates_projected_feed', 'generated_at'), 0) %}
+          {% set s = namespace(start=0) %}
+          {% if cur_granted and not eligible %}
+            {% set s.start = hh_ts %}
+          {% elif (1800 - into) <= lead and cur_end <= hh_ts + 1800 %}
+            {% set s.start = hh_ts + 1800 %}
+          {% endif %}
+          {% set sl = as_local(as_datetime(s.start)) if s.start > 0 else none %}
+          {% set sm = (sl.hour * 60 + sl.minute) if sl is not none else 0 %}
+          {% set row = namespace(ok=false) %}
+          {% if s.start > 0 %}
+            {% for r in (state_attr('sensor.agile_import_rates_projected_feed', 'results') or []) %}
+              {% if as_timestamp(r.get('valid_from'), 0) == s.start %}
+                {% set used = r.get('allowance_used_h_at_start') %}
+                {% set rc = r.get('dispatch_cars', []) %}
+                {% if r.get('dispatch_planned', false) is sameas true
+                      and (r.get('tariff_band') == 'dispatch_overlay' or (s.start == hh_ts and r.get('tariff_band') == 'day_dispatch_unconfirmed'))
+                      and used is number and used is not boolean and 0 <= used < 6
+                      and (('ev1' in rc) or (is_state('input_boolean.evplan_ev2_present', 'on') and 'ev2' in rc)) %}
+                  {% set row.ok = true %}
+                {% endif %}
+              {% endif %}
+            {% endfor %}
+          {% endif %}
+          {{ s.start > 0 and row.ok
+             and is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and not (sm >= 1410 or sm < 330)
+             and not is_state('binary_sensor.evplan_bonus_charge_window_now', 'on')
+             and is_state('binary_sensor.iog_battery_headroom_ok', 'on')
+             and 0 <= soc < (tgt - 1)
+             and generated > 0 and (now_ts - generated) <= 300 }}
+        attributes:
+          lead_s: 300
+          hold: >-
+            {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+            {% set drawing = ((state_attr('binary_sensor.iog_ev_drawing_now', 'ev1_kw') | float(0)) >= thr)
+                             or (is_state('input_boolean.evplan_ev2_present', 'on') and (state_attr('binary_sensor.iog_ev_drawing_now', 'ev2_kw') | float(0)) >= thr) %}
+            {{ not drawing }}
+          start: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set cur_end = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {{ hh_ts if (cur_end > hh_ts and not is_state('binary_sensor.iog_battery_charge_eligible', 'on')) else hh_ts + 1800 }}
+          end: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set cur_end = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set st = hh_ts if (cur_end > hh_ts and not is_state('binary_sensor.iog_battery_charge_eligible', 'on')) else hh_ts + 1800 %}
+            {% set ns = namespace(end=st + 1800) %}
+            {% for r in (state_attr('sensor.agile_import_rates_projected_feed', 'results') or []) %}
+              {% if as_timestamp(r.get('valid_from'), 0) == ns.end and r.get('dispatch_planned', false) is sameas true and r.get('tariff_band') == 'dispatch_overlay' %}
+                {% set ns.end = as_timestamp(r.get('valid_to'), 0) %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.end }}
+          start_option: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set cur_end = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set st = hh_ts if (cur_end > hh_ts and not is_state('binary_sensor.iog_battery_charge_eligible', 'on')) else hh_ts + 1800 %}
+            {{ st | timestamp_custom('%H:%M:%S') }}
+          end_option: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set cur_end = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set st = hh_ts if (cur_end > hh_ts and not is_state('binary_sensor.iog_battery_charge_eligible', 'on')) else hh_ts + 1800 %}
+            {% set ns = namespace(end=st + 1800) %}
+            {% for r in (state_attr('sensor.agile_import_rates_projected_feed', 'results') or []) %}
+              {% if as_timestamp(r.get('valid_from'), 0) == ns.end and r.get('dispatch_planned', false) is sameas true and r.get('tariff_band') == 'dispatch_overlay' %}
+                {% set ns.end = as_timestamp(r.get('valid_to'), 0) %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.end | timestamp_custom('%H:%M:%S') }}
+          label: >-
+            {% set hh_ts = (as_timestamp(now()) // 1800) * 1800 %}
+            {% set cur_end = states('sensor.evplan_dispatch_chain') | float(0) %}
+            {% set st = hh_ts if (cur_end > hh_ts and not is_state('binary_sensor.iog_battery_charge_eligible', 'on')) else hh_ts + 1800 %}
+            {% set ns = namespace(end=st + 1800) %}
+            {% for r in (state_attr('sensor.agile_import_rates_projected_feed', 'results') or []) %}
+              {% if as_timestamp(r.get('valid_from'), 0) == ns.end and r.get('dispatch_planned', false) is sameas true and r.get('tariff_band') == 'dispatch_overlay' %}
+                {% set ns.end = as_timestamp(r.get('valid_to'), 0) %}
+              {% endif %}
+            {% endfor %}
+            {{ st | timestamp_custom('%a %H:%M') }}-{{ ns.end | timestamp_custom('%H:%M') }}
+      - name: EV Plan Battery At Floor On Day Rate
+        unique_id: evplan_battery_day_floor
+        default_entity_id: binary_sensor.evplan_battery_at_floor_on_day_rate
+        icon: mdi:battery-alert
+        # The thing Phase 1/2 are meant to eliminate: battery at its cutoff (+1 %) while the house pays 38.95p.
+        state: >-
+          {% set t = now() %}{% set m = t.hour * 60 + t.minute %}
+          {% set night = m >= 1410 or m < 330 %}
+          {% set soc = states('sensor.givtcp_your_inverter_serial_soc') | float(-1) %}
+          {% set cutoff = states('number.givtcp_your_inverter_serial_battery_power_cutoff') | float(4) %}
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and not night
+             and not is_state('binary_sensor.iog_battery_charge_eligible', 'on')
+             and 0 <= soc <= cutoff + 1 }}
+
+  - triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+    sensor:
+      - name: EV Plan Battery Floor Day Rate Hours Today
+        unique_id: evplan_battery_floor_day_hours_today
+        default_entity_id: sensor.evplan_battery_floor_day_rate_hours_today
+        unit_of_measurement: h
+        state_class: total
+        icon: mdi:battery-alert-variant-outline
+        # +1 min per minute at floor on day rate; resets at local midnight. Trigger template: restores over restart.
+        state: >-
+          {% set prev = this.state | float(0) if this.state not in ['unknown','unavailable'] else 0 %}
+          {% set day = this.attributes.get('day', '') if this.attributes is defined else '' %}
+          {% set base = prev if day == now().strftime('%Y-%m-%d') else 0 %}
+          {{ (base + (1/60 if is_state('binary_sensor.evplan_battery_at_floor_on_day_rate','on') else 0)) | round(3) }}
+        attributes:
+          day: "{{ now().strftime('%Y-%m-%d') }}"
+      - name: EV Plan Battery Floor Day Rate Hours Total
+        unique_id: evplan_battery_floor_day_hours_total
+        default_entity_id: sensor.evplan_battery_floor_day_rate_hours_total
+        unit_of_measurement: h
+        state_class: total_increasing
+        icon: mdi:battery-alert-variant-outline
+        state: >-
+          {% set prev = this.state | float(0) if this.state not in ['unknown','unavailable'] else 0 %}
+          {{ (prev + (1/60 if is_state('binary_sensor.evplan_battery_at_floor_on_day_rate','on') else 0)) | round(3) }}
+
+automation:
+  - id: evplan_bonus_arm_request_plan
+    alias: EV Plan - Phase 1 Request A Fresh Battery Plan When A Bonus Slot Confirms
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.evplan_bonus_arm_needed
+        to: "on"
+        id: confirm
+      - trigger: time_pattern
+        minutes: "/1"
+        seconds: 15
+        id: retry
+    conditions:
+      - condition: state
+        entity_id: input_boolean.evplan_bonus_arm_enabled
+        state: "on"
+      - condition: state
+        entity_id: input_boolean.evplan_bonus_arm_defaults_applied
+        state: "on"
+      - condition: state
+        entity_id: binary_sensor.evplan_bonus_arm_needed
+        state: "on"
+      - condition: template
+        # at most 3 requests per half-hour, spaced by the retry interval
+        value_template: >-
+          {% set key = (now().strftime('%Y%m%d%H') ~ ('00' if now().minute < 30 else '30')) %}
+          {% set n = (states('input_number.evplan_bonus_arm_requests_hh') | int(0)) if states('input_text.evplan_bonus_arm_hh_key') == key else 0 %}
+          {% set last = as_timestamp(states('input_datetime.evplan_bonus_arm_last_request'), 0) %}
+          {{ n < 3 and (now().timestamp() - last) >= (states('input_number.evplan_bonus_arm_retry_min') | float(4)) * 60 - 5 }}
+    actions:
+      - variables:
+          key: "{{ now().strftime('%Y%m%d%H') ~ ('00' if now().minute < 30 else '30') }}"
+      - variables:
+          n: >-
+            {{ ((states('input_number.evplan_bonus_arm_requests_hh') | int(0)) if states('input_text.evplan_bonus_arm_hh_key') == (key | string) else 0) + 1 }}
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.evplan_bonus_arm_hh_key
+        data:
+          value: "{{ key | string }}"
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_bonus_arm_requests_hh
+        data:
+          value: "{{ n }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.evplan_bonus_arm_last_request
+        data:
+          timestamp: "{{ now().timestamp() }}"
+      - action: shell_command.agile_generation_request
+        continue_on_error: true
+        data:
+          reason: evplan_bonus_confirmed
+      # same follow-up as the existing request sites in agile_energy_management.yaml
+      - if:
+          - condition: state
+            entity_id: input_boolean.agile_generation_coordinator_authoritative
+            state: "on"
+          - condition: state
+            entity_id: input_boolean.agile_generation_coordinator_active
+            state: "off"
+        then:
+          - action: homeassistant.update_entity
+            continue_on_error: true
+            target:
+              entity_id: sensor.agile_generation_coordinator_runner
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.evplan_bonus_arm_last_reason
+        data:
+          value: >-
+            {{ now().strftime('%H:%M:%S') }} plan request {{ n }}/3 ({{ trigger.id }}): bonus confirmed, battery
+            {{ states('sensor.givtcp_your_inverter_serial_soc') }}% < target {{ states('sensor.agile_battery_dynamic_target_soc') }}%,
+            {{ state_attr('binary_sensor.evplan_bonus_arm_needed', 'minutes_left') }} min left
+
+  - id: evplan_floor_alert
+    alias: EV Plan - Phase 1 Battery At Floor On Day Rate Alert
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.evplan_battery_at_floor_on_day_rate
+        to: "on"
+        for: "00:10:00"
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.evplan_floor_alert_enabled
+        state: "on"
+      - condition: state
+        entity_id: binary_sensor.evplan_battery_at_floor_on_day_rate
+        state: "on"
+        for: "00:10:00"
+      - condition: template
+        # one alert per floor episode (at most every 2 h)
+        value_template: "{{ now().timestamp() - as_timestamp(states('input_datetime.evplan_floor_last_alert'), 0) > 7200 }}"
+    actions:
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.evplan_floor_last_alert
+        data:
+          timestamp: "{{ now().timestamp() }}"
+      - action: script.agile_notify_user_phone
+        continue_on_error: true
+        data:
+          title: EV plan - battery empty on day rate
+          message: >-
+            House battery has been at {{ states('sensor.givtcp_your_inverter_serial_soc') }}% for 10 min at 38.95p.
+            Today so far: {{ states('sensor.evplan_battery_floor_day_rate_hours_today') }} h.
+          tag: evplan-floor
+
+  - id: evplan_bonus_arm_defaults
+    alias: EV Plan - Phase 1 First-Boot Defaults (once)
+    mode: single
+    triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: template
+        value_template: "{{ is_state('input_boolean.evplan_bonus_arm_defaults_applied', 'off') }}"
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_bonus_arm_retry_min
+        data:
+          value: 4
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_bonus_arm_min_left_min
+        data:
+          value: 4
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.evplan_bonus_arm_defaults_applied

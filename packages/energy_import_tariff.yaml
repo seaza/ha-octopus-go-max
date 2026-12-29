@@ -1,0 +1,146 @@
+# Energy import tariff switch (measure D interim, staged 2026-11-19).
+# One selector for the import tariff. Default (first option) is Agile, so the
+# first load is a no-op. Export stays Agile Outgoing regardless of this setting.
+# Foundation for the full one-switch build: the full build adds the confirmed
+# mode, the EV gate, bonus slots and the fuse budget behind this same selector.
+input_select:
+  energy_import_tariff:
+    name: Energy Import Tariff
+    icon: mdi:swap-horizontal-bold
+    options:
+      - Agile
+      - Intelligent Go Max
+
+automation:
+  - id: energy_import_tariff_refresh_projected_feed
+    alias: Energy Import Tariff - Refresh Projected Import Feed
+    description: >-
+      Refresh only the projected import-rate feed when the import tariff selector
+      changes. No device, inverter or car actions.
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id: input_select.energy_import_tariff
+        not_from:
+          - unknown
+          - unavailable
+        not_to:
+          - unknown
+          - unavailable
+    action:
+      - action: homeassistant.update_entity
+        continue_on_error: true
+        target:
+          entity_id: sensor.agile_import_rates_projected_feed
+      - action: logbook.log
+        data:
+          name: Energy Import Tariff
+          entity_id: input_select.energy_import_tariff
+          message: >-
+            Import tariff set to {{ trigger.to_state.state }} (from {{ trigger.from_state.state }});
+            projected import feed refreshed.
+
+  - id: energy_import_tariff_refresh_on_dispatch_change
+    alias: Energy Import Tariff - Refresh Import Feed On Octopus Dispatch Change
+    description: >-
+      In Intelligent Go Max mode, refresh only the projected import-rate feed when
+      Octopus planned dispatches or dispatching state change, when a car's own Wall
+      Connector starts or stops drawing (held 45 s), and just after each half-hour
+      boundary, so dispatch-overlay pricing tracks Octopus and Wall Connector
+      confirmation. Read-only for devices. Throttled to one refresh per 60 s: a change
+      that arrives inside the throttle is queued once and refreshed as soon as the
+      throttle expires (charlie sdm-refresh v2, 2026-11-19). Unavailable/unknown
+      Octopus blips are ignored; a recovery from unavailable must hold 30 s.
+    mode: queued
+    max: 2
+    max_exceeded: silent
+    trigger:
+      - platform: state
+        id: dispatch_plan
+        entity_id:
+          - binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching
+          - binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching
+        attribute: planned_dispatches
+      - platform: state
+        id: dispatch_state
+        entity_id:
+          - binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching
+          - binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching
+        from:
+          - "on"
+          - "off"
+        to:
+          - "on"
+          - "off"
+      - platform: numeric_state
+        id: wall_connector_start
+        entity_id:
+          - sensor.wall_connector_power
+          - sensor.wall_connector_power_2
+        above: 0.2
+        for:
+          seconds: 45
+      - platform: numeric_state
+        id: wall_connector_stop
+        entity_id:
+          - sensor.wall_connector_power
+          - sensor.wall_connector_power_2
+        below: 0.2
+        for:
+          seconds: 45
+      - platform: time_pattern
+        id: half_hour
+        minutes: "/30"
+        seconds: 40
+    condition:
+      - condition: state
+        entity_id: input_select.energy_import_tariff
+        state: Intelligent Go Max
+      - condition: template
+        alias: Ignore Octopus unavailable/unknown blips
+        value_template: >-
+          {% set bad = ['unknown', 'unavailable', 'none', 'None', ''] %}
+          {% if (trigger.platform | default('')) == 'state' %}
+            {{ trigger.to_state is not none and trigger.to_state.state not in bad }}
+          {% else %}
+            true
+          {% endif %}
+    action:
+      - variables:
+          bad_states:
+            - unknown
+            - unavailable
+            - none
+            - None
+            - ""
+          recovering_from_blip: >-
+            {{ (trigger.platform | default('')) == 'state'
+               and (trigger.from_state is none or trigger.from_state.state in ['unknown', 'unavailable', 'none', 'None', '']) }}
+          source_entity: "{{ trigger.entity_id | default('') }}"
+      - if:
+          - condition: template
+            value_template: "{{ recovering_from_blip }}"
+        then:
+          - delay:
+              seconds: 30
+          - condition: template
+            alias: Recovered Octopus entity held a valid state for 30 s
+            value_template: >-
+              {{ source_entity != '' and states(source_entity) not in bad_states
+                 and (as_timestamp(now()) - as_timestamp(states[source_entity].last_changed, 0)) >= 29 }}
+      - variables:
+          feed_age_s: >-
+            {{ (as_timestamp(now()) - as_timestamp(states.sensor.agile_import_rates_projected_feed.last_updated, 0)) | round(1) }}
+      - if:
+          - condition: template
+            value_template: "{{ feed_age_s | float(0) < 60 }}"
+        then:
+          - delay:
+              seconds: "{{ ([61 - (feed_age_s | float(0)), 1] | max) | round(0, 'ceil') | int }}"
+      - condition: state
+        entity_id: input_select.energy_import_tariff
+        state: Intelligent Go Max
+      - action: homeassistant.update_entity
+        continue_on_error: true
+        target:
+          entity_id: sensor.agile_import_rates_projected_feed

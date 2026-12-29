@@ -1,0 +1,18 @@
+request_32a:
+  name: Request 32 A at car
+  description: Request a fixed 32 A through the existing Tesla Fleet connection. Does not start charging or change Wall Connector limits or power sharing.
+  fields:
+    vehicle:
+      name: Vehicle
+      required: true
+      selector:
+        select:
+          options:
+            - ev1
+            - ev2
+    validate_only:
+      name: Validate without sending
+      description: Check the loaded Tesla entity without waking or commanding the car.
+      default: false
+      selector:
+        boolean:

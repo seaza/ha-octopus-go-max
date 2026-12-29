@@ -1,0 +1,693 @@
+# HC-31 rev 3 dynamic amp controller. Master switch (evplan_amp_enabled) and our Go Max gate (evplan_amp_gomax_agreed): nothing below can write a size while either is off.
+# HC-48: no helper below has an initial: value, so every switch, counter and timestamp is restored as it was before a restart (new helpers start off / at their minimum).
+# Writes ONLY number.set_value (8-31 A) / agile_tesla_current.request_32a on the two charge-current numbers.
+# HC-42: when sensor.evplan_cover_plan is available and this half-hour is one the
+# house battery needs (need_now / evening_starts / morning_starts), EV1's amps
+# follow the cover plan: lower them to stretch the car's kWh across those slots,
+# or raise them (up to 32 A) to fit the Leave-By SoC into fewer slots. Leave-By
+# pace still wins if the car would otherwise miss its target. 16 A only when both
+# Wall Connectors are active (power-share); EV2 is gone so 32 A is available.
+# The shared clock is HA's own allowance setting. Plunge / happy-hour is unchanged.
+# Never starts, stops, bumps, wakes, or writes charge limit, Ready-By, target or any Octopus entity.
+input_boolean:
+  evplan_amp_enabled:
+    name: EV amp controller enabled
+  evplan_amp_gomax_agreed:
+    name: EV amp controller - HA- Go Max amp-only carve-out agreed
+  evplan_amp_ev1_restore_latch:
+    name: EV amp ev1 restore latch
+  evplan_amp_ev1_disabled_today:
+    name: EV amp ev1 disabled today
+  evplan_amp_ev1_probe_failed:
+    name: EV amp ev1 probe failed
+  evplan_amp_ev1_retried:
+    name: EV amp ev1 retried
+  evplan_amp_ev2_restore_latch:
+    name: EV amp ev2 restore latch
+  evplan_amp_ev2_disabled_today:
+    name: EV amp ev2 disabled today
+  evplan_amp_ev2_probe_failed:
+    name: EV amp ev2 probe failed
+  evplan_amp_ev2_retried:
+    name: EV amp ev2 retried
+
+input_number:
+  evplan_amp_margin_h:
+    name: EV amp clock margin
+    min: 0
+    max: 2
+    step: 0.25
+    unit_of_measurement: h
+  evplan_amp_unknown_car_reserve_h:
+    name: EV amp reserve for a car with unknown need
+    min: 0
+    max: 6
+    step: 0.5
+    unit_of_measurement: h
+  evplan_amp_shared_ended_ts:
+    name: EV amp power-sharing last joined or left ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_pack_kwh_ev1:
+    name: EV amp EV1 usable pack
+    min: 40
+    max: 100
+    step: 0.5
+    unit_of_measurement: kWh
+  evplan_amp_pack_kwh_ev2:
+    name: EV amp EV2 usable pack
+    min: 40
+    max: 100
+    step: 0.5
+    unit_of_measurement: kWh
+  evplan_amp_ev1_writes_today:
+    name: EV amp ev1 writes today
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+  evplan_amp_ev1_sizing_writes_today:
+    name: EV amp ev1 sizing writes today
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+  evplan_amp_ev1_last_write_ts:
+    name: EV amp ev1 last write ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev1_last_write_amps:
+    name: EV amp ev1 last write amps
+    min: 0
+    max: 32
+    step: 1
+    mode: box
+  evplan_amp_ev1_ramped_down_ts:
+    name: EV amp ev1 ramped down ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev1_verify_ts:
+    name: EV amp ev1 verify ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev1_plan_changed_ts:
+    name: EV amp ev1 plan changed ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev1_stale_ticks:
+    name: EV amp ev1 stale ticks
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+  evplan_amp_ev2_writes_today:
+    name: EV amp ev2 writes today
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+  evplan_amp_ev2_sizing_writes_today:
+    name: EV amp ev2 sizing writes today
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+  evplan_amp_ev2_last_write_ts:
+    name: EV amp ev2 last write ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev2_last_write_amps:
+    name: EV amp ev2 last write amps
+    min: 0
+    max: 32
+    step: 1
+    mode: box
+  evplan_amp_ev2_ramped_down_ts:
+    name: EV amp ev2 ramped down ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev2_verify_ts:
+    name: EV amp ev2 verify ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev2_plan_changed_ts:
+    name: EV amp ev2 plan changed ts
+    min: 0
+    max: 4000000000
+    step: 1
+    mode: box
+  evplan_amp_ev2_stale_ticks:
+    name: EV amp ev2 stale ticks
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+
+template:
+  - trigger:
+      - trigger: event
+        event_type: event_template_reloaded
+      - trigger: homeassistant
+        event: start
+    sensor:
+      - name: evplan_amp_last_reload
+        unique_id: evplan_amp_last_reload
+        device_class: timestamp
+        state: "{{ now().isoformat() }}"
+  - binary_sensor:
+      # our own sizing gate (HA- Go Max confirmed iog_ev_planner_may_command_* is not to be used for amps): off until User agrees
+      - name: evplan_amp_command_ok_ev1
+        unique_id: evplan_amp_command_ok_ev1
+        state: >-
+          {{ is_state('input_boolean.evplan_amp_gomax_agreed', 'on')
+             and is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and is_state('binary_sensor.agile_tesla_api_command_allowed', 'on')
+             and is_state('input_boolean.agile_tesla_api_lockout', 'off') }}
+      - name: evplan_amp_command_ok_ev2
+        unique_id: evplan_amp_command_ok_ev2
+        state: >-
+          {{ is_state('input_boolean.evplan_amp_gomax_agreed', 'on')
+             and is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and is_state('binary_sensor.agile_tesla_api_command_allowed', 'on')
+             and is_state('input_boolean.agile_tesla_api_lockout', 'off') }}
+      # both Wall Connectors delivering = power-sharing (instant; the 7 min settle window after a join or a leave is evplan_amp_shared_ended_ts, set on every change)
+      - name: evplan_amp_shared_charging
+        unique_id: evplan_amp_shared_charging
+        state: >-
+          {{ (states('sensor.wall_connector_power') | float(0)) > (states('input_number.iog_ev_draw_confirm_kw') | float(1.0))
+             and (states('sensor.wall_connector_power_2') | float(0)) > (states('input_number.iog_ev_draw_confirm_kw') | float(1.0)) }}
+  - sensor:
+      - name: evplan_amp_target
+        unique_id: evplan_amp_target
+        state: "{{ states('input_boolean.evplan_amp_enabled') }}"
+        attributes:
+          plan: >-
+            {%- set now_ts = as_timestamp(now()) -%}
+            {#- HC-65: cap used comes from the Octopus integration's own charge-cap-hours figure (built from Octopus dispatch data); HA's own estimate is no longer an input. Unavailable reads as fully used (no cap left). -#}
+            {%- set used_parts = [states('sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_charge_cap_hours') | float(6)] -%}
+            {%- if is_state('input_boolean.evplan_ev2_present', 'on') -%}
+              {%- set used_parts = used_parts + [states('sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_charge_cap_hours') | float(6)] -%}
+            {%- endif -%}
+            {%- set used_h = used_parts | max -%}
+            {%- set margin_h = states('input_number.evplan_amp_margin_h') | float(0.5) -%}
+            {%- set reserve_h = states('input_number.evplan_amp_unknown_car_reserve_h') | float(4.0) -%}
+            {%- set follow_s = 1800 -%}{%- set safety_min = 5 -%}{%- set draw_min_s = 90 -%}
+            {%- set draw_kw = states('input_number.iog_ev_draw_confirm_kw') | float(1.0) -%}
+            {%- set floor_a = [8, (draw_kw * 1.25 * 1000 / 226) | round(0, 'ceil') | int] | max -%}
+            {%- set hold = (not is_state('binary_sensor.evplan_amp_shared_charging', 'off')) or (now_ts - states('input_number.evplan_amp_shared_ended_ts') | float(0)) < 420 -%}
+            {#- HC-72: this car's VIN on EITHER Wall Connector = home + plugged-in, whatever the Tesla feed says (it can lag 8+ min after a plug-in: GPS 'Zero amp zone', cable off). Same rule as steering and the overnight plan (wc_vin). No VIN on either connector -> the Tesla home / cable readings decide exactly as before. -#}
+            {%- set wc1 = states('sensor.wall_connector_vehicle') | string | trim | upper -%}
+            {%- set wc2 = states('sensor.wall_connector_vehicle_2') | string | trim | upper -%}
+            {%- set M = {
+              'ev1': {'vin': 'YOUR_EV1_VIN', 'dev': 'your_octopus_ev1_device_id', 'num': 'number.ev1_charge_current', 'wc': 'sensor.evplan_ev1_wc_power',
+                        'soc': 'sensor.agile_ev_ev1_persistent_battery_soc', 'trk': 'device_tracker.ev1_location', 'cable': 'binary_sensor.ev1_charge_cable',
+                        'draw': 'binary_sensor.iog_ev_ev1_drawing', 'leave': 'input_datetime.evplan_ev1_leave_by', 'pack': 'input_number.evplan_amp_pack_kwh_ev1'},
+              'ev2': {'vin': 'YOUR_EV2_VIN', 'dev': 'your_octopus_ev2_device_id', 'num': 'number.charge_current', 'wc': 'sensor.evplan_ev2_wc_power',
+                        'soc': 'sensor.agile_ev_ev2_persistent_battery_soc', 'trk': 'device_tracker.ev2_unifi', 'cable': 'binary_sensor.charge_cable',
+                        'draw': 'binary_sensor.iog_ev_ev2_drawing', 'leave': 'input_datetime.evplan_ev2_leave_by', 'pack': 'input_number.evplan_amp_pack_kwh_ev2'} } -%}
+            {%- set cn = namespace(C={}) -%}
+            {%- for c, m in M.items() -%}
+              {%- set disp = 'binary_sensor.octopus_energy_' ~ m.dev ~ '_intelligent_dispatching' -%}
+              {%- set wc_vin = wc1 == m.vin or wc2 == m.vin -%}
+              {%- set home = wc_vin or is_state(m.trk, 'home') -%}
+              {%- set soc = states(m.soc) | float(none) -%}
+              {#- HC-67: car need to the car's leave target (input_number.evplan_<car>_leave_target), not 100. Unreadable target -> 80, the same fallback as steering's facts (open question). -#}
+              {%- set ltgt = states('input_number.evplan_' ~ c ~ '_leave_target') | float(80) -%}
+              {%- set need = none if (not home or soc is none) else ([ltgt - soc, 0] | max) / 100 * (states(m.pack) | float(60)) / 0.93 -%}
+              {%- set lb = states(m.leave) -%}
+              {%- set lb_ts = none if lb in ['unknown', 'unavailable', ''] else as_timestamp(today_at(lb)) -%}
+              {%- set lb_ts = none if lb_ts is none else (lb_ts if lb_ts > now_ts else lb_ts + 86400) -%}
+              {%- set pe = state_attr(disp, 'current_end') -%}
+              {%- set pe_ts = none if pe is none else as_timestamp(pe, none) -%}
+              {%- set pn = namespace(end=pe_ts) -%}
+              {%- for d in (state_attr(disp, 'planned_dispatches') or []) | sort(attribute='start') -%}
+                {%- set s = as_timestamp(d.start, none) -%}{%- set e = as_timestamp(d.end, none) -%}
+                {%- if pn.end is not none and s is not none and e is not none and s <= pn.end + 60 and e > pn.end -%}{%- set pn.end = e -%}{%- endif -%}
+              {%- endfor -%}
+              {%- set amps = states(m.num) | int(none) -%}
+              {%- set rd = states('input_number.evplan_amp_' ~ c ~ '_ramped_down_ts') | float(0) -%}
+              {%- set cn.C = dict(cn.C, **{c: {'home': home, 'plugged': wc_vin or is_state(m.cable, 'on'), 'in_disp': is_state(disp, 'on'),
+                    'draw_s': (now_ts - as_timestamp(states[m.draw].last_changed)) if is_state(m.draw, 'on') else 0,
+                    'wc_kw': states(m.wc) | float(none), 'need': need, 'leave_ts': lb_ts, 'plan_end_ts': pn.end, 'amps': amps, 'rd_ts': (rd if rd > 0 else none)}}) -%}
+            {%- endfor -%}
+            {%- set C = cn.C -%}
+            {#- HC-82b: per car, is another Octopus slot still ahead? True when the car is plugged in and either Octopus has a planned dispatch that has not ended and starts before Leave-By, or dispatch steering can still win one: 05:30-23:30, steering gate on, car below its leave target, Octopus cap hours left > 0, and one more one-hour Ready-By step after the granted chain (or now) still fits before 23:30 / Leave-By. Used by the tick to skip the 'dispatch ended' restore in a gap between slots. -#}
+            {%- set ah = namespace(v={}) -%}
+            {%- set hm_a = now().hour * 60 + now().minute -%}
+            {%- set t_cut_a = as_timestamp(today_at('23:30')) -%}
+            {%- for c in (['ev1'] if not is_state('input_boolean.evplan_ev2_present', 'on') else ['ev1', 'ev2']) -%}
+              {%- set m = M[c] -%}{%- set ci = C[c] -%}
+              {%- set sl = namespace(v=false) -%}
+              {%- for d in (state_attr('binary_sensor.octopus_energy_' ~ m.dev ~ '_intelligent_dispatching', 'planned_dispatches') or []) -%}
+                {%- set s = as_timestamp(d.start, none) -%}{%- set e = as_timestamp(d.end, none) -%}
+                {%- if s is not none and e is not none and e > now_ts and (ci.leave_ts is none or s < ci.leave_ts) -%}{%- set sl.v = true -%}{%- endif -%}
+              {%- endfor -%}
+              {%- set cap_left_a = 6.0 - (states('sensor.octopus_energy_' ~ m.dev ~ '_intelligent_charge_cap_hours') | float(6)) -%}
+              {%- set hz_a = [t_cut_a, ci.leave_ts] | min if ci.leave_ts is not none else t_cut_a -%}
+              {%- set ref_a = ci.plan_end_ts if (ci.plan_end_ts is not none and ci.plan_end_ts > now_ts) else now_ts -%}
+              {%- set more_a = 330 <= hm_a < 1410 and is_state('binary_sensor.evplan_steer_gate', 'on') and (ci.need or 0) > 0.05 and cap_left_a > 0 and ((ref_a // 3600) * 3600 + 3600) <= hz_a -%}
+              {%- set ah.v = dict(ah.v, **{c: (ci.plugged and (sl.v or more_a)) | bool}) -%}
+            {%- endfor -%}
+            {#- HC-31 target_power core. Inputs: now_ts, used_h, margin_h, reserve_h, follow_s, safety_min, draw_min_s, floor_a, draw_kw, hold (power-share hold active), C (dict per car, incl. wc_kw). Output JSON. -#}
+            {%- set PMAX = 7.2 -%}{%- set PSHARE = 3.6 -%}{%- set V = 226.0 -%}
+            {%- set ns = namespace(act=[], left=6.0 - margin_h - used_h, K=0.0, out={}, reason='', tmp={}) -%}
+            {%- set fleet_act = ['ev1'] if not is_state('input_boolean.evplan_ev2_present', 'on') else ['ev1', 'ev2'] -%}
+            {%- for c in fleet_act -%}
+              {%- set ci = C[c] -%}
+              {%- if ci.home and ci.plugged and ci.in_disp and ci.draw_s >= draw_min_s and (ci.need or 0) > 0.05 -%}
+                {%- set ns.act = ns.act + [c] -%}{%- set ns.K = ns.K + ci.need -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- set fleet = ['ev1'] if not is_state('input_boolean.evplan_ev2_present', 'on') else ['ev1', 'ev2'] -%}
+            {%- for c in fleet if c not in ns.act -%}
+              {%- set ns.left = ns.left - (reserve_h if C[c].need is none else ([C[c].need, 0.0] | max) / PMAX) -%}
+            {%- endfor -%}
+            {%- set n = ns.act | length -%}
+            {%- set own = namespace(v=false) -%}{%- for c in ns.act -%}{%- if C[c].amps is not none and C[c].amps < 32 -%}{%- set own.v = true -%}{%- endif -%}{%- endfor -%}
+            {%- set kk = namespace(n=0, sum=0.0) -%}
+            {%- for c in ['ev1', 'ev2'] -%}{%- if C[c].wc_kw is not none and C[c].wc_kw > draw_kw -%}{%- set kk.n = kk.n + 1 -%}{%- set kk.sum = kk.sum + C[c].wc_kw -%}{%- endif -%}{%- endfor -%}
+            {%- set shared = n == 2 or hold or kk.n >= 2 -%}
+            {%- set per_cap = PSHARE if shared else PMAX -%}
+            {%- set tot_cap = PSHARE * n if shared else PMAX -%}
+            {#- HC-91 (User 12 Dec): being short of energy for the cap alone no longer forces full rate when the 23:30-05:30 manual full-rate charge (and the cheap morning slots held back before Leave-By) can cover the rest. ov91 = what the overnight window can add before Leave-By at full rate. The cap runs midday to midday, so tomorrow morning's slots before Leave-By come out of this same cap: morn_h is held back from this evening's cap, the cover plan's morning battery top-up half-hours (morning_slots), or, when the house battery covers the house until 23:30 (cover plan evening_shortfall_kwh not above 0, the same test steering uses), the whole 05:30-to-Leave-By window, never more than the cap left. The car also charges in those morning slots, so they count toward the target. k_slots = what this evening's bonus slots must still deliver; amps are sized to deliver only that over the evening cap, stretching the cap over more slots. Full rate only when evening slots + overnight + morning together still cannot reach the target. With no overnight or morning window ahead (Leave-By before 23:30) this is exactly the old rule. -#}
+            {%- set _c91 = state_attr('sensor.evplan_cover_plan', 'plan') -%}
+            {%- set cov91 = _c91 if _c91 is mapping else (_c91 | from_json if (_c91 is string and _c91 | trim | first == '{') else {}) -%}
+            {%- set cov91_ok = cov91 is mapping and states('sensor.evplan_cover_plan') not in ['unknown', 'unavailable', 'none', 'None', ''] -%}
+            {%- set t_cut91 = as_timestamp(today_at('23:30')) -%}{%- set t_m91 = t_cut91 + 21600 -%}
+            {%- set lv91 = namespace(ts=none) -%}
+            {%- for c in ns.act -%}{%- if C[c].leave_ts is not none and (lv91.ts is none or C[c].leave_ts < lv91.ts) -%}{%- set lv91.ts = C[c].leave_ts -%}{%- endif -%}{%- endfor -%}
+            {%- set ov91 = 0.0 if (lv91.ts is none or now_ts >= t_cut91) else PMAX * ([([lv91.ts, t_m91] | min) - t_cut91, 0] | max) / 3600.0 -%}
+            {%- set mw91 = 0.0 if (lv91.ts is none or now_ts >= t_cut91) else ([lv91.ts - t_m91, 0] | max) / 3600.0 -%}
+            {%- set covered91 = cov91_ok and not ((cov91.get('evening_shortfall_kwh') | float(0)) > 0) and not (cov91.get('plunge_or_happy_hour') | bool(false)) -%}
+            {%- set mb91 = ((cov91.get('morning_slots') | int(0)) * 0.5) if cov91_ok else 0.0 -%}
+            {%- set morn_h = [[ns.left, 0] | max, (mw91 if covered91 else [mb91, mw91] | min)] | min -%}
+            {%- set left_eve = ns.left - morn_h -%}
+            {%- set k_slots = [ns.K - ov91 - PMAX * morn_h, 0] | max -%}
+            {%- if n == 0 -%}
+              {%- set ns.reason = 'no active car' -%}
+            {%- elif (left_eve <= 0 and k_slots > 0) or (left_eve > 0 and k_slots >= tot_cap * left_eve * (0.97 if own.v else 0.9)) -%}
+              {%- for c in ns.act -%}{%- set ns.out = dict(ns.out, **{c: PMAX}) -%}{%- endfor -%}
+              {%- set ns.reason = 'clock short: full rate' -%}
+            {%- else -%}
+              {%- set p_tot = [tot_cap, [1.8 * n, (k_slots / left_eve) if left_eve > 0 else 0] | max] | min -%}
+              {%- set per_max = per_cap -%}
+              {%- for c in ns.act -%}
+                {%- set ns.out = dict(ns.out, **{c: [per_max, [1.8, p_tot * C[c].need / ns.K] | max] | min}) -%}
+              {%- endfor -%}
+              {%- set ns.reason = ('spare clock: %.2f kW total' % p_tot) ~ ((' (overnight covers %.1f kWh, %.2f h cap held for the morning)' % (ov91, morn_h)) if (ov91 > 0 or morn_h > 0) else '') -%}
+              {%- for c in ns.act -%}
+                {%- set ci = C[c] -%}
+                {%- set h_dead = none if ci.leave_ts is none else (ci.leave_ts - 3600 - now_ts) / 3600.0 -%}
+                {%- if h_dead is not none and h_dead <= 0 -%}
+                  {%- set ns.out = dict(ns.out, **{c: PMAX}) -%}{%- set ns.reason = 'leave-by margin reached' -%}
+                {%- else -%}
+                  {%- if h_dead is not none and ci.need / h_dead > ns.out[c] -%}
+                    {%- set ns.out = dict(ns.out, **{c: [PMAX, ci.need / h_dead] | min}) -%}{%- set ns.reason = 'leave-by pace' -%}
+                  {%- endif -%}
+                  {%- set in_grace = ci.rd_ts is not none and now_ts - ci.rd_ts < follow_s -%}
+                  {%- set at_full = (32 if ci.amps is none else ci.amps) >= 32 -%}
+                  {#- HC-82: the granted chain being short is not by itself a reason to jump to full rate. While dispatch steering can still win more slots (cap hours left after the granted chain, a further hourly Ready-By step that still fits before 23:30 / Leave-By, steering gate on) and the overnight manual charge could still cover what the slots do not, amps stay at the spare-clock value so the 6 h cap is stretched. Full rate only when slots are scarce. Only evaluated 05:30-23:30, the hours the controller runs. -#}
+                  {%- set hm_now = now().hour * 60 + now().minute -%}
+                  {%- set t_cut = as_timestamp(today_at('23:30')) -%}
+                  {%- set t_hz = [t_cut, ci.leave_ts] | min if ci.leave_ts is not none else t_cut -%}
+                  {%- set h_chain = [((ci.plan_end_ts - now_ts) / 3600.0), 0] | max if ci.plan_end_ts is not none else 0 -%}
+                  {%- set can_steer = 330 <= hm_now < 1410 and is_state('binary_sensor.evplan_steer_gate', 'on') and ci.plan_end_ts is not none and (6.0 - used_h - h_chain) > 0 and ((ci.plan_end_ts // 3600) * 3600 + 3600) <= t_hz -%}
+                  {%- set ov_end = [ci.leave_ts, t_cut + 21600] | min if ci.leave_ts is not none else t_cut + 21600 -%}
+                  {%- set ov_kwh = PMAX * ([ov_end - t_cut, 0] | max) / 3600.0 -%}
+                  {%- set ov_short = ci.need > PMAX * h_chain + ov_kwh -%}
+                  {%- set hold_for_steer = can_steer and not ov_short -%}
+                  {%- if ci.plan_end_ts is not none and not in_grace and not at_full and not hold_for_steer -%}
+                    {%- set h_plan = (ci.plan_end_ts - now_ts) / 3600.0 - safety_min / 60.0 -%}
+                    {%- if h_plan <= 0 or ci.need >= per_cap * h_plan -%}
+                      {%- set ns.out = dict(ns.out, **{c: PMAX}) -%}{%- set ns.reason = 'granted slots short: catch up at full rate' -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endif -%}
+            {%- set ns.tmp = {} -%}
+            {%- for c, p in ns.out.items() -%}
+              {%- set a = (p * 1000.0 / V - 1e-9) | round(0, 'ceil') | int -%}
+              {%- set ns.tmp = dict(ns.tmp, **{c: {'kw': p | round(4), 'amps': [32, [floor_a, a] | max] | min}}) -%}
+            {%- endfor -%}
+            {%- set _raw = state_attr('sensor.evplan_cover_plan', 'plan') -%}
+            {%- set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) -%}
+            {%- set cov_ok = states('sensor.evplan_cover_plan') not in ['unknown', 'unavailable', 'none', 'None', ''] -%}
+            {%- set plunge = cov.get('plunge_or_happy_hour') | bool(false) -%}
+            {%- set hh_lbl = ((now_ts // 1800) * 1800) | timestamp_custom('%H:%M') -%}
+            {%- set eve = cov.get('evening_starts') or [] -%}
+            {%- set morn = cov.get('morning_starts') or [] -%}
+            {%- set in_morning = hh_lbl in morn -%}
+            {%- set in_granted = (cov.get('need_now') | bool(false)) or (hh_lbl in eve) -%}
+            {%- set in_cov = in_morning or in_granted -%}
+            {#- HC-65: in a granted evening slot only the evening-need amps apply (tonight_amps, 0 = none); the morning-sized 'amps' no longer holds amps down tonight. -#}
+            {%- set cov_a = (cov.get('amps') | int(0)) if in_morning else (cov.get('tonight_amps') | int(0)) -%}
+            {#- HC-61: the cover plan's 8 A may not override 'clock short: full rate' (the cap left cannot cover the car's charge at a lower rate; 100% by Leave-By is not optional). -#}
+            {%- if cov_ok and (not plunge) and in_cov and cov_a >= 8 and 'ev1' in ns.tmp and ns.reason not in ['leave-by margin reached', 'clock short: full rate'] -%}
+              {%- set cap_a = 16 if shared else 32 -%}
+              {%- set a_cov = [cap_a, [floor_a, cov_a] | max] | min -%}
+              {%- set a = a_cov -%}
+              {# Leave-By pace already in ns.out may be higher; never go below that. #}
+              {%- set paced = ns.tmp.ev1.amps | int(8) -%}
+              {#- HC-91: while the evening slots must still deliver energy that the overnight charge and morning slots cannot (k_slots > 0), the cover plan amps never go below the amps sized for that. -#}
+              {%- if ns.reason == 'leave-by pace' or ((ov91 > 0 or morn_h > 0) and k_slots > 0) -%}{%- set a = [a, paced] | max -%}{%- endif -%}
+              {%- set ns.tmp = dict(ns.tmp, **{'ev1': {'kw': (a * V / 1000) | round(4), 'amps': a}}) -%}
+              {# HC-57b: the reason names whatever set the amps; when Leave-By pace is higher than the cover plan amps it stays 'leave-by pace'. #}
+              {%- if a == a_cov -%}
+                {%- set ns.reason = (cov.get('amp_reason', 'cover plan amps') if in_morning else cov.get('tonight_amp_reason', cov.get('amp_reason', 'cover plan amps'))) -%}
+              {%- endif -%}
+            {%- endif -%}
+            {{ {'cars': ns.tmp, 'reason': ns.reason, 'ahead': ah.v} | tojson }}
+
+script:
+  evplan_amp_write:
+    alias: EV amp single writer (HC-31)
+    mode: queued
+    max: 4
+    fields:
+      car: {description: ev1 or ev2}
+      amps: {description: 8-32}
+      kind: {description: size or restore}
+      reason: {description: free text}
+      safety: {description: "true only for safety restores (fault or Saving Session or tariff swap or master off); they may write any time"}
+    sequence:
+      - variables:
+          num: "{{ 'number.ev1_charge_current' if car == 'ev1' else 'number.charge_current' }}"
+          a: "{{ amps | int(0) }}"
+          writes: "{{ states('input_number.evplan_amp_' ~ car ~ '_writes_today') | int(99) }}"
+          sizing: "{{ states('input_number.evplan_amp_' ~ car ~ '_sizing_writes_today') | int(99) }}"
+      - variables:
+          cur: "{{ states(num) | int(none) }}"
+          ours: "{{ states('input_number.evplan_amp_' ~ car ~ '_last_write_amps') | int(32) < 32 or is_state('input_boolean.evplan_amp_' ~ car ~ '_restore_latch', 'on') }}"
+          last_ts: "{{ states('input_number.evplan_amp_' ~ car ~ '_last_write_ts') | float(0) }}"
+          draw_kw: "{{ states('input_number.iog_ev_draw_confirm_kw') | float(1.0) }}"
+          sec_hh: "{{ (now().minute % 30) * 60 + now().second }}"
+          is_safety: "{{ safety | default(false) | bool(false) }}"
+      # hard guards, independent of the decision template
+      # Go Max HC-32: a Tesla can stop for minutes on a current change, so no non-safety write (size, ramp-up, restore) within 3 min after :00/:30 or from :25/:55 to the next :03/:33
+      # restore (32 A): only ever undoes a ramp WE wrote; works with the master switch and our sizing gate off; never during a Tesla API lockout
+      # size: needs master switch + our gate + Go Max tariff + drawing + no Saving Session + no ramp-down within 7 min of a join / leave + at most 16 A while sharing + floor + 5 min spacing
+      - condition: template
+        value_template: >-
+          {{ car in ['ev1', 'ev2'] and 8 <= a <= 32
+             and (car != 'ev2' or is_state('input_boolean.evplan_ev2_present', 'on'))
+             and (is_safety or 0 <= sec_hh < 1800)
+             and cur is not none and cur != a
+             and writes < 100
+             and ((kind == 'restore' and a == 32 and ours
+                   and is_state('binary_sensor.agile_tesla_api_command_allowed', 'on')
+                   and is_state('input_boolean.agile_tesla_api_lockout', 'off'))
+                  or (kind == 'size' and sizing < 100
+                      and is_state('binary_sensor.evplan_amp_command_ok_' ~ car, 'on')
+                      and is_state('input_boolean.evplan_amp_enabled', 'on')
+                      and is_state('binary_sensor.iog_ev_' ~ car ~ '_drawing', 'on')
+                      and is_state('binary_sensor.agile_savings_session_power_down_active', 'off')
+                      and (a >= cur or (as_timestamp(now()) - states('input_number.evplan_amp_shared_ended_ts') | float(0)) >= 420)
+                      and (a <= 16 or is_state('binary_sensor.evplan_amp_shared_charging', 'off'))
+                      and a * 0.226 >= draw_kw * 1.25
+                      and as_timestamp(now()) - last_ts >= 300)) }}
+      - choose:
+          - conditions: "{{ a == 32 }}"
+            sequence:
+              - action: agile_tesla_current.request_32a
+                data: {vehicle: "{{ car }}"}
+        default:
+          - action: number.set_value
+            target: {entity_id: "{{ num }}"}
+            data: {value: "{{ a }}"}
+      - action: script.agile_tesla_api_record_call
+        continue_on_error: true
+        data: {command_signature: "evplan_amp_{{ car }}_{{ a }}A_{{ kind }}", reason: "HC-31 amp control {{ car }} {{ cur }} A -> {{ a }} A ({{ kind }}): {{ reason }}"}
+      - action: input_number.set_value
+        target: {entity_id: "input_number.evplan_amp_{{ car }}_writes_today"}
+        data: {value: "{{ writes + 1 }}"}
+      - if: "{{ kind == 'size' }}"
+        then:
+          - action: input_number.set_value
+            target: {entity_id: "input_number.evplan_amp_{{ car }}_sizing_writes_today"}
+            data: {value: "{{ sizing + 1 }}"}
+      - action: input_number.set_value
+        target: {entity_id: "input_number.evplan_amp_{{ car }}_last_write_ts"}
+        data: {value: "{{ as_timestamp(now()) | int }}"}
+      - action: input_number.set_value
+        target: {entity_id: "input_number.evplan_amp_{{ car }}_last_write_amps"}
+        data: {value: "{{ a }}"}
+      - action: input_number.set_value
+        target: {entity_id: "input_number.evplan_amp_{{ car }}_verify_ts"}
+        data: {value: "{{ as_timestamp(now()) | int }}"}
+      - if: "{{ a == 32 }}"
+        then:
+          - action: input_number.set_value
+            target: {entity_id: "input_number.evplan_amp_{{ car }}_ramped_down_ts"}
+            data: {value: 0}
+          - action: input_boolean.turn_off
+            target: {entity_id: "input_boolean.evplan_amp_{{ car }}_restore_latch"}
+        else:
+          - if: "{{ states('input_number.evplan_amp_' ~ car ~ '_ramped_down_ts') | float(0) == 0 }}"
+            then:
+              - action: input_number.set_value
+                target: {entity_id: "input_number.evplan_amp_{{ car }}_ramped_down_ts"}
+                data: {value: "{{ as_timestamp(now()) | int }}"}
+
+automation:
+  - id: evplan_amp_tick
+    alias: EV amp controller tick (HC-31)
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: /5
+      - trigger: state
+        entity_id: [binary_sensor.iog_ev_ev1_drawing, binary_sensor.iog_ev_ev2_drawing]
+        for: {seconds: 120}
+      - trigger: state
+        entity_id:
+          - binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching
+          - binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching
+    conditions:
+      # 23:30-05:30: no amp control at all
+      - condition: time
+        after: "05:30:00"
+        before: "23:30:00"
+      # reload glitch: hold for 5 min after any template reload
+      - condition: template
+        value_template: "{{ (now() - (states('sensor.evplan_amp_last_reload') | as_datetime(now() - timedelta(hours=1))) > timedelta(minutes=0)) and states('sensor.evplan_amp_target') in ['on', 'off'] and states('binary_sensor.iog_ev_ev1_drawing') in ['on', 'off'] }}"
+    actions:
+      - variables:
+          # HC-88: since HC-82b added the 'ahead' true/false flags, the plan attribute arrives as a JSON string, not a mapping, so want was always none and no amp was written; parse it here (a mapping still passes straight through).
+          plan: "{%- set p = state_attr('sensor.evplan_amp_target', 'plan') -%}{{ p if p is mapping else (p | from_json if (p is string and p | trim | first == '{') else none) }}"
+          evening: "{{ now().hour == 23 and now().minute >= 20 }}"
+          sec_hh: "{{ (now().minute % 30) * 60 + now().second }}"
+          settling: "{{ (as_timestamp(now()) - states('input_number.evplan_amp_shared_ended_ts') | float(0)) < 420 }}"
+          blackout: "{{ sec_hh < 0 or sec_hh >= 1800 }}"
+          shared: "{{ (not is_state('binary_sensor.evplan_amp_shared_charging', 'off')) or settling }}"
+          tariff_ok: "{{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max') }}"
+      - repeat:
+          for_each: "{{ ['ev1'] if not is_state('input_boolean.evplan_ev2_present', 'on') else ['ev1', 'ev2'] }}"
+          sequence:
+            - variables:
+                car: "{{ repeat.item }}"
+                num: "{{ 'number.ev1_charge_current' if car == 'ev1' else 'number.charge_current' }}"
+                cur: "{{ states(num) | int(none) }}"
+                ours: "{{ states('input_number.evplan_amp_' ~ car ~ '_last_write_amps') | int(32) < 32 or is_state('input_boolean.evplan_amp_' ~ car ~ '_restore_latch', 'on') }}"
+                cur_eff: "{{ [cur, 16] | min if (shared and cur is not none) else cur }}"
+                want: "{{ (plan.cars[car].amps if plan is mapping and car in plan.cars else none) }}"
+                last_ts: "{{ states('input_number.evplan_amp_' ~ car ~ '_last_write_ts') | float(0) }}"
+                drawing: "{{ is_state('binary_sensor.iog_ev_' ~ car ~ '_drawing', 'on') }}"
+                wc: "{{ states('sensor.evplan_' ~ car ~ '_wc_power') | float(0) }}"
+                # HC-57b: seconds since this car's Octopus dispatch switched on (a slot can start mid half-hour, e.g. 08:43)
+                slot_age: >-
+                  {%- set d = 'binary_sensor.octopus_energy_' ~ ('your_octopus_ev1_device_id' if car == 'ev1' else 'your_octopus_ev2_device_id') ~ '_intelligent_dispatching' -%}
+                  {{ (as_timestamp(now()) - as_timestamp(states[d].last_changed)) | int if is_state(d, 'on') else 999999 }}
+                # HC-61: seconds since the amp plan last changed (e.g. Leave-By edited mid-slot), so a new lower target can be applied at once, not at the next :00/:30
+                plan_age: >-
+                  {%- set t = states['sensor.evplan_amp_target'] -%}
+                  {{ (as_timestamp(now()) - as_timestamp(t.last_updated)) | int if t is not none else 999999 }}
+            - variables:
+                # safety restores may write any time; the rest wait for 3 min after :00/:30 and stop 3 min before it (no latch: a slot that continues cancels them)
+                safety_reason: >-
+                  {{ not tariff_ok or is_state('input_boolean.evplan_amp_enabled', 'off')
+                       or is_state('binary_sensor.agile_savings_session_power_down_active', 'on')
+                       or is_state('input_boolean.evplan_amp_' ~ car ~ '_disabled_today', 'on') }}
+                soft_reason: >-
+                  {{ evening
+                       or not is_state('binary_sensor.octopus_energy_' ~ ('your_octopus_ev1_device_id' if car == 'ev1' else 'your_octopus_ev2_device_id') ~ '_intelligent_dispatching', 'on')
+                       or (not drawing and as_timestamp(now()) - last_ts >= 360) }}
+            # HC-82b: a gap between Octopus slots is not 'outside slots'. While Octopus still has a slot planned for this car before its Leave-By,
+            # or dispatch steering can still win one (plan 'ahead' flag), dispatch-off / not-drawing does not restore 32 A. Evening (23:20) and safety restores are unchanged.
+            - variables:
+                gap_hold: "{{ plan is mapping and ((plan.get('ahead') or {}).get(car, false) | bool(false)) }}"
+            - variables:
+                soft_reason: "{{ soft_reason and (evening or not gap_hold) }}"
+            # a join / leave: the split is in transit for ~4-7 min -> no verdicts on the write, no 'octopus not following' clock
+            - if: "{{ settling }}"
+              then:
+                - action: input_number.set_value
+                  target: {entity_id: "input_number.evplan_amp_{{ car }}_verify_ts"}
+                  data: {value: 0}
+                - action: input_boolean.turn_off
+                  target: {entity_id: "input_boolean.evplan_amp_{{ car }}_retried"}
+                - if: "{{ states('input_number.evplan_amp_' ~ car ~ '_ramped_down_ts') | float(0) > 0 }}"
+                  then:
+                    - action: input_number.set_value
+                      target: {entity_id: "input_number.evplan_amp_{{ car }}_ramped_down_ts"}
+                      data: {value: "{{ as_timestamp(now()) | int }}"}
+            - choose:
+                # restore paths: evening, switched off, saving session, dispatch ended, stopped drawing, latch
+                - conditions: "{{ ours and (safety_reason or (soft_reason and not blackout)) }}"
+                  sequence:
+                    - choose:
+                        # already at 32 A: nothing to write, just close our books
+                        - conditions: "{{ cur == 32 }}"
+                          sequence:
+                            - action: input_number.set_value
+                              target: {entity_id: "input_number.evplan_amp_{{ car }}_last_write_amps"}
+                              data: {value: 32}
+                            - action: input_number.set_value
+                              target: {entity_id: "input_number.evplan_amp_{{ car }}_ramped_down_ts"}
+                              data: {value: 0}
+                            - action: input_boolean.turn_off
+                              target: {entity_id: "input_boolean.evplan_amp_{{ car }}_restore_latch"}
+                        - conditions: "{{ cur is not none }}"
+                          sequence:
+                            - action: script.evplan_amp_write
+                              data: {car: "{{ car }}", amps: 32, kind: restore, reason: "restore", safety: "{{ safety_reason }}"}
+                      default:
+                        - action: input_boolean.turn_on
+                          target: {entity_id: "input_boolean.evplan_amp_{{ car }}_restore_latch"}
+                # a non-safety restore that falls in the blackout is deferred, without a latch: if the next SMART slot continues, it never happens
+                - conditions: "{{ ours and soft_reason and blackout }}"
+                  sequence: []
+                # Octopus not following a ramp-down within 30 min -> 32 A, off for the day
+                - conditions: >-
+                    {{ not settling and not blackout and states('input_number.evplan_amp_' ~ car ~ '_ramped_down_ts') | float(0) > 0
+                         and states('input_number.evplan_amp_' ~ car ~ '_plan_changed_ts') | float(0) <= states('input_number.evplan_amp_' ~ car ~ '_ramped_down_ts') | float(0)
+                         and as_timestamp(now()) - states('input_number.evplan_amp_' ~ car ~ '_ramped_down_ts') | float(0) > 1800 }}
+                  sequence:
+                    - action: input_boolean.turn_on
+                      target: {entity_id: "input_boolean.evplan_amp_{{ car }}_disabled_today"}
+                    - action: script.evplan_amp_write
+                      data: {car: "{{ car }}", amps: 32, kind: restore, reason: "octopus not following"}
+                # write not taken: Wall Connector kW not within 15 % of the request 3 min after a write -> retry once, then 32 A and off
+                - conditions: >-
+                    {%- set vts = states('input_number.evplan_amp_' ~ car ~ '_verify_ts') | float(0) -%}
+                    {%- set la = states('input_number.evplan_amp_' ~ car ~ '_last_write_amps') | int(32) -%}
+                    {%- set wc = states('sensor.evplan_' ~ car ~ '_wc_power') | float(0) -%}
+                    {%- set other = state_attr('sensor.evplan_' ~ car ~ '_wc_power', 'other_kw') | float(0) -%}
+                    {%- set exp = la * 0.226 if other <= 1.0 else [la * 0.226, 3.6] | min -%}
+                    {{ not settling and not blackout and vts > 0 and drawing and as_timestamp(now()) - vts >= 300 and la < 32 and (wc - exp) | abs > 0.15 * exp }}
+                  sequence:
+                    - if: "{{ is_state('input_boolean.evplan_amp_' ~ car ~ '_retried', 'off') }}"
+                      then:
+                        - action: input_boolean.turn_on
+                          target: {entity_id: "input_boolean.evplan_amp_{{ car }}_retried"}
+                        - action: script.evplan_amp_write
+                          data: {car: "{{ car }}", amps: "{{ states('input_number.evplan_amp_' ~ car ~ '_last_write_amps') | int }}", kind: size, reason: "retry: write not taken"}
+                      else:
+                        - action: input_boolean.turn_on
+                          target: {entity_id: "input_boolean.evplan_amp_{{ car }}_disabled_today"}
+                        - action: script.evplan_amp_write
+                          data: {car: "{{ car }}", amps: 32, kind: restore, reason: "write not taken", safety: true}
+                # sizing: ramp up now; ramp down only at :00/:30 + 90 s (or in the first 6.5 min of a dispatch that starts mid half-hour, or of a plan change), 10 min spacing, after an Octopus replan
+                - conditions: >-
+                    {{ not evening and not blackout and want is not none and cur is not none and drawing
+                         and is_state('input_boolean.evplan_amp_enabled', 'on')
+                         and is_state('input_boolean.evplan_amp_' ~ car ~ '_disabled_today', 'off')
+                         and as_timestamp(now()) - last_ts >= 300
+                         and want != cur and (want == 32 and cur < 32 or (want - cur_eff) | abs >= 3)
+                         and not (shared and want > 16 and not ours)
+                         and not (want < cur_eff and wc >= 0.3 and want >= (wc * 1000 / 226) | round(0))
+                         and (want > cur_eff or (not settling and (0 <= sec_hh < 1800 or slot_age | int(999999) < 390 or plan_age | int(999999) < 390) and as_timestamp(now()) - last_ts >= 0
+                                             and is_state('input_boolean.evplan_amp_' ~ car ~ '_probe_failed', 'off')
+                                             and (states('input_number.evplan_amp_' ~ car ~ '_last_write_amps') | int(32) == 32
+                                                  or states('input_number.evplan_amp_' ~ car ~ '_plan_changed_ts') | float(0) > last_ts))) }}
+                  sequence:
+                    - if: "{{ want > cur_eff and ((want == 32 and ours) or ('granted slots short' in plan.reason and cur < 32)) }}"
+                      then:
+                        - action: input_boolean.turn_on
+                          target: {entity_id: "input_boolean.evplan_amp_{{ car }}_probe_failed"}
+                    - action: script.evplan_amp_write
+                      data:
+                        car: "{{ car }}"
+                        amps: "{{ want }}"
+                        kind: "{{ 'restore' if (want == 32 and ours) else 'size' }}"
+                        reason: "{{ plan.reason }}"
+
+  - id: evplan_amp_shared_track
+    alias: EV amp controller - note when power-sharing starts or ends (HC-31)
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.evplan_amp_shared_charging
+        from: ["on", "off"]
+        to: ["on", "off"]
+    actions:
+      - action: input_number.set_value
+        target: {entity_id: input_number.evplan_amp_shared_ended_ts}
+        data: {value: "{{ as_timestamp(now()) | int }}"}
+
+  - id: evplan_amp_plan_changed
+    alias: EV amp controller - record Octopus replans (HC-31)
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching
+        attribute: planned_dispatches
+        variables: {car: ev1}
+      - trigger: state
+        entity_id: binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching
+        attribute: planned_dispatches
+        variables: {car: ev2}
+    actions:
+      - action: input_number.set_value
+        target: {entity_id: "input_number.evplan_amp_{{ car }}_plan_changed_ts"}
+        data: {value: "{{ as_timestamp(now()) | int }}"}
+      - if: "{{ states('input_number.evplan_amp_' ~ car ~ '_ramped_down_ts') | float(0) > 0 }}"
+        then:
+          - action: input_number.set_value
+            target: {entity_id: "input_number.evplan_amp_{{ car }}_ramped_down_ts"}
+            data: {value: 0}
+      # HC-57b: a failed probe stops further ramp-downs only until Octopus replans ("no more probing unless Octopus grants", HC-31)
+      - if: "{{ is_state('input_boolean.evplan_amp_' ~ car ~ '_probe_failed', 'on') }}"
+        then:
+          - action: input_boolean.turn_off
+            target: {entity_id: "input_boolean.evplan_amp_{{ car }}_probe_failed"}
+
+  - id: evplan_amp_daily_reset
+    alias: EV amp controller daily reset (HC-31)
+    triggers:
+      - trigger: time
+        at: "05:29:00"
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id:
+            - input_number.evplan_amp_ev1_writes_today
+            - input_number.evplan_amp_ev1_sizing_writes_today
+            - input_number.evplan_amp_ev2_writes_today
+            - input_number.evplan_amp_ev2_sizing_writes_today
+        data: {value: 0}
+      - action: input_boolean.turn_off
+        target:
+          entity_id:
+            - input_boolean.evplan_amp_ev1_disabled_today
+            - input_boolean.evplan_amp_ev2_disabled_today
+            - input_boolean.evplan_amp_ev1_probe_failed
+            - input_boolean.evplan_amp_ev2_probe_failed
+            - input_boolean.evplan_amp_ev1_retried
+            - input_boolean.evplan_amp_ev2_retried
