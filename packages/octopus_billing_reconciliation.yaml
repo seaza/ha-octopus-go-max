@@ -1,0 +1,3 @@
+sensor:
+  - platform: octopus_billing_reconciliation
+    scan_interval: 300

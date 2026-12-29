@@ -1,0 +1,517 @@
+# IOG grid-aware battery: LIVE SUBSET (maintainer, 19 Nov 2026, User's go 21:06 GMT).
+# Integration v1 (offline-built 19 Nov 2026): the battery planner consumes
+# binary_sensor.iog_battery_charge_eligible and sensor.iog_session_reserve_target_kwh
+# (Intelligent Go Max only; supported, unguarded joint sources).
+# The NESO/Elexon rest + command_line sensors and the session score/reserve
+# templates stay staged in the original local support templates (they need
+# rest.reload / command_line.reload and only feed the planner hook).
+# No allowance cap: Octopus plans each car. No inverter, car or Octopus writes.
+# Headroom limits use template defaults 32 A EV share / 80 A site budget.
+# HC-32 (28 Nov 2026): half-hour boundary carry. A continuous SMART dispatch + unbroken draw no longer drops
+# price/charge eligibility for 60 s at :00/:30. Fresh confirmation is unchanged for everything else.
+
+template:
+  - binary_sensor:
+      - default_entity_id: binary_sensor.iog_gab_in_night_window
+        unique_id: iog_gab_in_night_window
+        name: IOG GAB In Night Window
+        icon: mdi:weather-night
+        state: >-
+          {% set t = now().astimezone(now().tzinfo).time() %}
+          {{ t.strftime('%H:%M') >= '23:30' or t.strftime('%H:%M') < '05:30' }}
+        attributes:
+          timezone: Europe/London
+          window: 23:30-05:30 local, 05:30 exclusive
+      - default_entity_id: binary_sensor.iog_ev_drawing_now
+        unique_id: iog_gab_ev_drawing_now
+        name: IOG EV Drawing Now
+        icon: mdi:ev-station
+        state: >-
+          {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+          {% set ev1 = [states('sensor.ev1_charger_power_2') | float(0), states('sensor.evplan_ev1_wc_power') | float(0)] | max %}
+          {% set ev2 = [states('sensor.charger_power_2') | float(0), states('sensor.evplan_ev2_wc_power') | float(0)] | max %}
+          {{ ev1 >= thr or ev2 >= thr }}
+        attributes:
+          ev1_kw: "{{ [states('sensor.ev1_charger_power_2') | float(0), states('sensor.evplan_ev1_wc_power') | float(0)] | max | round(3) }}"
+          ev2_kw: "{{ [states('sensor.charger_power_2') | float(0), states('sensor.evplan_ev2_wc_power') | float(0)] | max | round(3) }}"
+          combined_kw: >-
+            {{ ([states('sensor.ev1_charger_power_2') | float(0), states('sensor.evplan_ev1_wc_power') | float(0)] | max)
+               + ([states('sensor.charger_power_2') | float(0), states('sensor.evplan_ev2_wc_power') | float(0)] | max) }}
+          rule: Per car max(Tesla charger power, own Wall Connector power) at or above the confirm threshold (default 1 kW). Used for headroom and display; price eligibility uses the per-car sustained check.
+      - default_entity_id: binary_sensor.iog_smart_dispatch_started_now
+        unique_id: iog_gab_smart_dispatch_started_now
+        name: IOG SMART Dispatch Covering Now
+        icon: mdi:calendar-start
+        state: >-
+          {% set now_ts = as_timestamp(now()) %}
+          {% macro covers(entity) -%}
+            {% set ns = namespace(ok=false) %}
+            {% for row in (state_attr(entity, 'planned_dispatches') or []) %}
+              {% set st = as_timestamp(row.start, none) if row.start is defined else none %}
+              {% set en = as_timestamp(row.end, none) if row.end is defined else none %}
+              {% set src = (row.source | default('') | string | upper) %}
+              {% if st is not none and en is not none and st <= now_ts < en and 'SMART' in src %}
+                {% set ns.ok = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ok }}
+          {%- endmacro %}
+          {{ covers('binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching') | trim == 'True'
+             or covers('binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching') | trim == 'True' }}
+        attributes:
+          rule: A car's Octopus SMART planned dispatch covers now. Display only; price eligibility pairs each car's own dispatch with that same car's draw.
+      - default_entity_id: binary_sensor.iog_battery_headroom_ok
+        unique_id: iog_battery_headroom_ok
+        name: IOG Battery Headroom OK
+        icon: mdi:fuse
+        state: >-
+          {% set volts = 230 %}
+          {% set ev_kw = state_attr('binary_sensor.iog_ev_drawing_now', 'combined_kw') | float(0) %}
+          {% set import_w = states('sensor.givtcp_your_inverter_serial_import_power') | float(0) %}
+          {% set already = (states('sensor.givtcp_your_inverter_serial_ac_charge_power') | float(0)) > 100 %}
+          {% set extra_w = 0 if already else 2600 %}
+          {% set ev_a = (ev_kw * 1000 + extra_w) / volts %}
+          {% set site_a = (import_w + extra_w) / volts %}
+          {% set ev_lim = states('input_number.iog_ev_share_a') | float(32) %}
+          {% set site_lim = states('input_number.iog_site_fuse_budget_a') | float(80) %}
+          {# Note 20 Nov: battery is not on the EV 32 A share; only the site budget gates it. #}
+          {{ site_a <= site_lim }}
+        attributes:
+          ev_amps_with_battery: "{{ ((((state_attr('binary_sensor.iog_ev_drawing_now', 'combined_kw') | float(0)) * 1000) + (0 if (states('sensor.givtcp_your_inverter_serial_ac_charge_power') | float(0)) > 100 else 2600)) / 230) | round(2) }}"
+          site_amps_with_battery: "{{ ((states('sensor.givtcp_your_inverter_serial_import_power') | float(0) + (0 if (states('sensor.givtcp_your_inverter_serial_ac_charge_power') | float(0)) > 100 else 2600)) / 230) | round(2) }}"
+          ev_share_a: "{{ states('input_number.iog_ev_share_a') }}"
+          site_budget_a: "{{ states('input_number.iog_site_fuse_budget_a') }}"
+          site_fuse_a: 100
+          reason: 100 A site fuse (budgeted). Battery grid charge is withheld if the site budget would be exceeded. The 32 A EV share is the cars' own limit and does not include the battery.
+
+  # Saving Session outlook v2 gates (maintainer 19 Nov 2026) with v3 hold sizing
+  # (28 Nov 2026, User: hold what we need, not a fixed amount).
+  # Calibration Aug 1 - Nov 19 2026 (111 days, 34 joined sessions; NESO DFS
+  # Service Requirement + Elexon BMRS LoLP/DRM, carbon, system prices):
+  #   NESO DFS Downwards Live published for the day: 34/34 session days.
+  #   Weekday with DFS Downwards Live -> 34/63 = 0.54. Weekday without -> 0/16.
+  #   Weekend -> 0/32 (22 had DFS). Weekday base rate 34/79 = 0.43.
+  #   Elexon de-rated margin and NESO carbon add no out-of-sample skill (LOO AUC
+  #   0.57 / 0.45, Brier worse than base rate) so they are context only.
+  #   DFS is published the same day 10:00-12:45, so before 13:00 a weekday with
+  #   no DFS yet uses the recent 30-day weekday session rate; after 13:00 with no
+  #   DFS the probability is 0 and the hold is released.
+  #   Sessions always fell inside the DFS requirement window; typical length 60 min.
+  - trigger:
+      - platform: time_pattern
+        minutes: "/1"
+      - platform: homeassistant
+        event: start
+      - platform: state
+        entity_id:
+          - event.octopus_energy_a_youraccount_octoplus_power_down_events
+          - sensor.iog_neso_dfs_today
+          - input_select.energy_import_tariff
+          - input_boolean.agile_savings_sessions_export_optimisation_enabled
+    action:
+      - variables:
+          iog_outlook: >-
+            {% set now_ts = as_timestamp(now()) %}
+            {% set n = now() %}
+            {% set ev = 'event.octopus_energy_a_youraccount_octoplus_power_down_events' %}
+            {% set joined = state_attr(ev, 'joined_events') or [] %}
+            {% set evs = (state_attr(ev, 'available_events') or []) + joined %}
+            {% set ann = namespace(s=0, e=0, code='') %}
+            {% for x in evs %}
+              {% set s0 = as_timestamp(x.start, 0) if x.start is defined else 0 %}
+              {% set e0 = as_timestamp(x.end, 0) if x.end is defined else 0 %}
+              {% if s0 > 0 and e0 > now_ts and (ann.s == 0 or s0 < ann.s) %}
+                {% set ann.s = s0 %}
+                {% set ann.e = e0 %}
+                {% set ann.code = (x.code | default(x.id | default(''))) | string %}
+              {% endif %}
+            {% endfor %}
+            {% set recent = namespace(d=[]) %}
+            {% for x in joined %}
+              {% set s0 = as_timestamp(x.start, 0) if x.start is defined else 0 %}
+              {% if s0 > 0 and (now_ts - 30 * 86400) <= s0 <= now_ts and as_local(as_datetime(s0)).weekday() < 5 %}
+                {% set recent.d = recent.d + [as_local(as_datetime(s0)).date() | string] %}
+              {% endif %}
+            {% endfor %}
+            {% set base_rate = [((recent.d | unique | list | count) / 21.4), 1.0] | min | round(2) %}
+            {% set dfs_state = states('sensor.iog_neso_dfs_today') %}
+            {% set dfs_ok = dfs_state not in ['unknown', 'unavailable', 'none', ''] %}
+            {% set dfs = namespace(s=0, e=0, n=0, mw=0) %}
+            {% if dfs_ok %}
+              {% set today_utc = utcnow().strftime('%Y-%m-%d') %}
+              {% for r in (state_attr('sensor.iog_neso_dfs_today', 'records') or []) %}
+                {% set fs = as_timestamp(today_utc ~ 'T' ~ (r.From_UTC | default('00:00')) ~ ':00+00:00', 0) %}
+                {% set te = as_timestamp(today_utc ~ 'T' ~ (r.To_UTC | default('00:00')) ~ ':00+00:00', 0) %}
+                {% set te = te + 86400 if te <= fs else te %}
+                {% if fs > 0 %}
+                  {% set dfs.n = dfs.n + 1 %}
+                  {% set dfs.s = fs if dfs.s == 0 or fs < dfs.s else dfs.s %}
+                  {% set dfs.e = te if te > dfs.e else dfs.e %}
+                  {% set dfs.mw = [dfs.mw, r.get('Service Requirement MW', 0) | float(0)] | max %}
+                {% endif %}
+              {% endfor %}
+            {% endif %}
+            {# 14:00 GMT default until NESO DFS publishes (~09:21-11:11 on session
+               days). Covers all 14 sessions since 26 Oct 2026, including the one
+               that started at 14:00. Once DFS is in, window_start is dfs.s. #}
+            {% set today14 = as_timestamp(n.replace(hour=14, minute=0, second=0, microsecond=0)) %}
+            {% set today19 = as_timestamp(n.replace(hour=19, minute=0, second=0, microsecond=0)) %}
+            {% set gm = is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set out = {'mode': 'none', 'probability': 0.0, 'window_start_ts': 0, 'window_end_ts': 0,
+                          'duration_s': 3600, 'hold_full': false, 'base_rate_30d': base_rate,
+                          'dfs_feed_ok': dfs_ok, 'dfs_rows_today': dfs.n, 'dfs_mw': dfs.mw} %}
+            {% if not gm %}
+              {% set out = dict(out, evidence='Not on Intelligent Go Max') %}
+            {% elif ann.s > 0 %}
+              {% set out = dict(out, mode='announced', probability=1.0, window_start_ts=ann.s, window_end_ts=ann.e,
+                   duration_s=(ann.e - ann.s), hold_full=is_state('input_boolean.agile_savings_sessions_export_optimisation_enabled', 'on'),
+                   evidence='Octopus Saving Session ' ~ ann.code ~ ' published/joined') %}
+            {% else %}
+              {% set today_end = dfs.e if dfs.n > 0 else today19 %}
+              {% if now_ts < today_end and n.weekday() < 5 %}
+                {% if dfs.n > 0 %}
+                  {% set out = dict(out, mode='likely', probability=0.54, window_start_ts=[dfs.s, now_ts] | max, window_end_ts=dfs.e,
+                       evidence='NESO DFS Downwards Live requirement today ' ~ dfs.n ~ ' half-hours, ' ~ dfs.mw | int ~ ' MW (34/63 weekdays with DFS had a session)') %}
+                {% elif n.hour < 13 %}
+                  {% set out = dict(out, mode='likely' if base_rate > 0 else 'none', probability=base_rate,
+                       window_start_ts=[today14, now_ts] | max, window_end_ts=today19,
+                       evidence=('NESO DFS not published yet (usually 10:00-12:45); recent 30-day weekday session rate ' ~ base_rate)
+                                ~ ('' if dfs_ok else '; NESO feed unavailable')) %}
+                {% else %}
+                  {% set out = dict(out, evidence='No NESO DFS Downwards requirement by 13:00 (0/16 such weekdays had a session)') %}
+                {% endif %}
+              {% elif now_ts < today_end %}
+                {% set out = dict(out, evidence='Weekend: 0/32 calibrated weekends had a session') %}
+              {% else %}
+                {% set t = n + timedelta(days=1) %}
+                {% if t.weekday() < 5 %}
+                  {% set out = dict(out, mode='likely' if base_rate > 0 else 'none', probability=base_rate,
+                       window_start_ts=as_timestamp(t.replace(hour=14, minute=0, second=0, microsecond=0)),
+                       window_end_ts=as_timestamp(t.replace(hour=19, minute=0, second=0, microsecond=0)),
+                       evidence='Tomorrow: awaiting NESO DFS; recent 30-day weekday session rate ' ~ base_rate) %}
+                {% else %}
+                  {% set out = dict(out, evidence='Tomorrow is a weekend: 0/32 calibrated weekends had a session') %}
+                {% endif %}
+              {% endif %}
+            {% endif %}
+            {{ out | to_json }}
+    sensor:
+      - default_entity_id: sensor.iog_session_likely_score
+        unique_id: iog_session_likely_score
+        name: IOG Session Likely Score
+        icon: mdi:gauge
+        state: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).probability }}"
+        attributes:
+          mode: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).mode }}"
+          evidence: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).evidence | default('') }}"
+          base_rate_30d: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).base_rate_30d }}"
+          dfs_feed_ok: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).dfs_feed_ok }}"
+          elexon_peak_derated_margin_gw: "{{ states('sensor.iog_elexon_peak_derated_margin') }}"
+          calibration: >-
+            Aug-Nov 2026, 111 days, 34 sessions. Weekday+NESO DFS Downwards Live 0.54 (34/63);
+            weekday no DFS 0/16; weekend 0/32. Elexon DRM/carbon: no out-of-sample skill (context only).
+      - default_entity_id: sensor.iog_session_reserve_target_kwh
+        unique_id: iog_session_reserve_target_kwh
+        name: IOG Session Reserve Target
+        unit_of_measurement: kWh
+        icon: mdi:battery-lock
+        # Display estimate only. The planner sizes the live hold from its own
+        # session-slot house-load forecast plus the named forecast-error margin,
+        # converted to stored energy with BATTERY_DISCHARGE_EFFICIENCY (0.871),
+        # then capped at the battery-side (DC) max output x duration (2.6 kW x
+        # hours, applied per half-hour slot). The 4% floor is added on top
+        # because it is unusable. hold_full (~96%) is no longer used.
+        state: >-
+          {% set o = iog_outlook if iog_outlook is mapping else iog_outlook | from_json %}
+          {% if o.mode == 'none' %}
+            0.0
+          {% else %}
+            {% set hours = o.duration_s / 3600 %}
+            {% set eff = 0.871 %}
+            {% set cover = hours * 1.4 / eff %}
+            {% set margin = [cover * 0.15, 0.25] | max %}
+            {% set cap = hours * (states('sensor.agile_battery_max_discharge_power') | float(2600) / 1000) %}
+            {% set extra = [cover + margin, cap] | min %}
+            {{ (9.523 * 0.04 + extra) | round(3) }}
+          {% endif %}
+        attributes:
+          mode: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).mode }}"
+          probability: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).probability }}"
+          window_start_ts: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).window_start_ts }}"
+          window_end_ts: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).window_end_ts }}"
+          duration_s: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).duration_s }}"
+          hold_full: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).hold_full }}"
+          evidence: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).evidence | default('') }}"
+          likelihood: "{{ (iog_outlook if iog_outlook is mapping else iog_outlook | from_json).probability }}"
+          applies_to: >-
+            Intelligent Go Max only. v3: the planner holds (economic_hold) after 05:30 so forecast net
+            house load for the session's own slots, plus a 15% / 0.25 kWh forecast-error margin, is in the
+            battery at every plausible session start (earliest first). The 2.6 kW battery-side (DC) cap is
+            applied per half-hour slot (1.3 kWh DC), so a 1 h session tops out at 0.381 + 2.6 = 2.981 kWh
+            / 31% including the unusable 4% floor. The 2600 W GivTCP limit is DC, not AC, so it is not
+            divided by 0.871.
+            Pre-DFS default window starts at 14:00 GMT (until NESO DFS publishes). Probability is a gate
+            (likely vs none), not a kWh scale; the hold is released after 13:00 on weekdays with no DFS,
+            and weekends stay no-hold. Announced uses the real window and the same inverter cap
+            (hold_full / 96% is not used). Refills from night / Happy Hour / bonus dispatch only, never day rate.
+
+  - trigger:
+      - platform: state
+        entity_id: sensor.agile_import_rates_projected_feed
+        attribute: results
+      - platform: time_pattern
+        minutes: "/1"
+      - platform: state
+        entity_id:
+          - binary_sensor.iog_gab_in_night_window
+          - sensor.evplan_ev1_wc_power
+          - sensor.evplan_ev2_wc_power
+          - sensor.ev1_charger_power_2
+          - sensor.charger_power_2
+          - binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching
+          - binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching
+          - binary_sensor.iog_battery_headroom_ok
+          - input_select.energy_import_tariff
+    binary_sensor:
+      # No allowance cap: Octopus plans each car (User, 19 Nov 2026). A bonus
+      # half-hour is cheap for the battery once that car STARTS charging inside
+      # THAT car's Octopus SMART planned dispatch: its own max(Wall Connector,
+      # Tesla charger) power at or above the confirm threshold for a 60 s
+      # debounce inside the current half-hour. User 20 Nov 2026: "if the car
+      # starts charging in the slot the whole slot is cheap even if the car
+      # stops charging" -> confirmed_hh_iso latches the rest of the half-hour and
+      # resets at the boundary. Night 23:30-05:30 is clock-only (unchanged).
+      - default_entity_id: binary_sensor.iog_battery_charge_price_eligible
+        unique_id: iog_battery_charge_price_eligible
+        name: IOG Battery Charge Price Eligible
+        icon: mdi:currency-gbp
+        state: >-
+          {% set sustain_s = 60 %}
+          {% set n = now() %}
+          {% set now_ts = as_timestamp(n) %}
+          {% set hh = n.replace(minute=(0 if n.minute < 30 else 30), second=0, microsecond=0) %}
+          {% set hh_ts = as_timestamp(hh) %}
+          {% set m = n.hour * 60 + n.minute %}
+          {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+          {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+          {% macro covers(entity) -%}
+            {% set ns = namespace(ok=false) %}
+            {% for row in (state_attr(entity, 'planned_dispatches') or []) %}
+              {% set st = as_timestamp(row.start, none) if row.start is defined else none %}
+              {% set en = as_timestamp(row.end, none) if row.end is defined else none %}
+              {% set src = (row.source | default('') | string | upper) %}
+              {% if st is not none and en is not none and st <= now_ts < en and 'SMART' in src %}
+                {% set ns.ok = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ok }}
+          {%- endmacro %}
+          {% macro sustained(power, prev_since) -%}
+            {% if power >= thr %}
+              {% set since = as_timestamp(prev_since, none) if prev_since else now_ts %}
+              {% set since = now_ts if since is none else since %}
+              {{ (now_ts - ([since, hh_ts] | max)) >= sustain_s }}
+            {% else %}
+              False
+            {% endif %}
+          {%- endmacro %}
+          {% set ev1_p = [states('sensor.evplan_ev1_wc_power') | float(0), states('sensor.ev1_charger_power_2') | float(0)] | max %}
+          {% set ev2_p = [states('sensor.evplan_ev2_wc_power') | float(0), states('sensor.charger_power_2') | float(0)] | max %}
+          {% set ev1_cov = covers('binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching') | trim == 'True' %}
+          {% set ev2_cov = covers('binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching') | trim == 'True' %}
+          {# HC-32 boundary carry (state only, never latched): for the first 60 s of a half-hour this car counts as confirmed when its
+             own SMART dispatch coverage AND its draw (>= threshold) have been one unbroken chain since at least 60 s BEFORE the boundary
+             (x_chain_since, so the previous half-hour was already confirmed by the normal rule) and both still hold right now.
+             confirmed_hh_iso is NOT set by the carry: after 60 s the normal rule (and its latch) takes over, and a draw that stops, a dispatch
+             gap or a new dispatch still needs the normal fresh 60 s confirmation. #}
+          {% set ev1_cs = as_timestamp(a.get('ev1_chain_since', ''), none) if a.get('ev1_chain_since', '') else none %}
+          {% set ev2_cs = as_timestamp(a.get('ev2_chain_since', ''), none) if a.get('ev2_chain_since', '') else none %}
+          {% set carry_b = ev1_cov and ev1_p >= thr and ev1_cs is not none and (hh_ts - ev1_cs) >= sustain_s and (now_ts - hh_ts) < sustain_s %}
+          {% set carry_v = ev2_cov and ev2_p >= thr and ev2_cs is not none and (hh_ts - ev2_cs) >= sustain_s and (now_ts - hh_ts) < sustain_s %}
+          {% set ev1_ok = ev1_cov and (sustained(ev1_p, a.get('ev1_above_since', '')) | trim == 'True' or carry_b) %}
+          {% set ev2_ok = ev2_cov and (sustained(ev2_p, a.get('ev2_above_since', '')) | trim == 'True' or carry_v) %}
+          {% if not is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            false
+          {% elif m >= 1410 or m < 330 %}
+            true
+          {% elif a.get('confirmed_hh_iso', '') == hh.isoformat() %}
+            true
+          {% else %}
+            {{ ev1_ok or ev2_ok }}
+          {% endif %}
+        attributes:
+          ev1_above_since: >-
+            {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% set p = [states('sensor.evplan_ev1_wc_power') | float(0), states('sensor.ev1_charger_power_2') | float(0)] | max %}
+            {% if p >= thr %}{{ a.get('ev1_above_since') or now().isoformat() }}{% endif %}
+          ev2_above_since: >-
+            {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% set p = [states('sensor.evplan_ev2_wc_power') | float(0), states('sensor.charger_power_2') | float(0)] | max %}
+            {% if p >= thr %}{{ a.get('ev2_above_since') or now().isoformat() }}{% endif %}
+          # HC-32: start of this car's CURRENT unbroken chain of (its own SMART dispatch covers now AND its draw >= the confirm
+          # threshold). Empty whenever either breaks. Used only by the half-hour boundary carry.
+          ev1_chain_since: >-
+            {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+            {% set now_ts = as_timestamp(now()) %}
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% set p = [states('sensor.evplan_ev1_wc_power') | float(0), states('sensor.ev1_charger_power_2') | float(0)] | max %}
+            {% macro covers(entity) -%}
+              {% set ns = namespace(ok=false) %}
+              {% for row in (state_attr(entity, 'planned_dispatches') or []) %}
+                {% set st = as_timestamp(row.start, none) if row.start is defined else none %}
+                {% set en = as_timestamp(row.end, none) if row.end is defined else none %}
+                {% set src = (row.source | default('') | string | upper) %}
+                {% if st is not none and en is not none and st <= now_ts < en and 'SMART' in src %}
+                  {% set ns.ok = true %}
+                {% endif %}
+              {% endfor %}
+              {{ ns.ok }}
+            {%- endmacro %}
+            {% if p >= thr and covers('binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching') | trim == 'True' %}{{ a.get('ev1_chain_since') or now().isoformat() }}{% endif %}
+          ev2_chain_since: >-
+            {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+            {% set now_ts = as_timestamp(now()) %}
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% set p = [states('sensor.evplan_ev2_wc_power') | float(0), states('sensor.charger_power_2') | float(0)] | max %}
+            {% macro covers(entity) -%}
+              {% set ns = namespace(ok=false) %}
+              {% for row in (state_attr(entity, 'planned_dispatches') or []) %}
+                {% set st = as_timestamp(row.start, none) if row.start is defined else none %}
+                {% set en = as_timestamp(row.end, none) if row.end is defined else none %}
+                {% set src = (row.source | default('') | string | upper) %}
+                {% if st is not none and en is not none and st <= now_ts < en and 'SMART' in src %}
+                  {% set ns.ok = true %}
+                {% endif %}
+              {% endfor %}
+              {{ ns.ok }}
+            {%- endmacro %}
+            {% if p >= thr and covers('binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching') | trim == 'True' %}{{ a.get('ev2_chain_since') or now().isoformat() }}{% endif %}
+          confirmed_hh_iso: >-
+            {% set sustain_s = 60 %}
+            {% set n = now() %}
+            {% set now_ts = as_timestamp(n) %}
+            {% set hh = n.replace(minute=(0 if n.minute < 30 else 30), second=0, microsecond=0) %}
+            {% set hh_ts = as_timestamp(hh) %}
+            {% set m = n.hour * 60 + n.minute %}
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% set thr = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+            {% macro covers(entity) -%}
+              {% set ns = namespace(ok=false) %}
+              {% for row in (state_attr(entity, 'planned_dispatches') or []) %}
+                {% set st = as_timestamp(row.start, none) if row.start is defined else none %}
+                {% set en = as_timestamp(row.end, none) if row.end is defined else none %}
+                {% set src = (row.source | default('') | string | upper) %}
+                {% if st is not none and en is not none and st <= now_ts < en and 'SMART' in src %}
+                  {% set ns.ok = true %}
+                {% endif %}
+              {% endfor %}
+              {{ ns.ok }}
+            {%- endmacro %}
+            {% macro sustained(power, prev_since) -%}
+              {% if power >= thr %}
+                {% set since = as_timestamp(prev_since, none) if prev_since else now_ts %}
+                {% set since = now_ts if since is none else since %}
+                {{ (now_ts - ([since, hh_ts] | max)) >= sustain_s }}
+              {% else %}
+                False
+              {% endif %}
+            {%- endmacro %}
+            {% set ev1_p = [states('sensor.evplan_ev1_wc_power') | float(0), states('sensor.ev1_charger_power_2') | float(0)] | max %}
+            {% set ev2_p = [states('sensor.evplan_ev2_wc_power') | float(0), states('sensor.charger_power_2') | float(0)] | max %}
+            {% set ev1_ok = covers('binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching') | trim == 'True'
+                             and sustained(ev1_p, a.get('ev1_above_since', '')) | trim == 'True' %}
+            {% set ev2_ok = covers('binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching') | trim == 'True'
+                              and sustained(ev2_p, a.get('ev2_above_since', '')) | trim == 'True' %}
+            {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') and not (m >= 1410 or m < 330)
+                  and (a.get('confirmed_hh_iso', '') == hh.isoformat() or ev1_ok or ev2_ok) %}{{ hh.isoformat() }}{% endif %}
+          confirmed_by: >-
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% set n = now() %}
+            {% set hh = n.replace(minute=(0 if n.minute < 30 else 30), second=0, microsecond=0) %}
+            {% set m = n.hour * 60 + n.minute %}
+            {% if m >= 1410 or m < 330 %}guaranteed_night{% elif a.get('confirmed_hh_iso', '') == hh.isoformat() %}bonus_confirmed_this_half_hour{% else %}per_car_dispatch_and_own_draw_check{% endif %}
+          sustain_seconds: 60
+          rule: >-
+            Night 23:30-05:30 local is always cheap (clock only). Outside it, a half-hour is cheap for the battery only when it is inside a car's Octopus SMART planned dispatch AND that same car's own max(Wall Connector, Tesla charger) power has been at or above the confirm threshold for 60 s (debounce) inside the current half-hour; once that happens the whole rest of that half-hour is cheap even if the car stops (User 20 Nov). No HA allowance cap: Octopus plans each car. Once confirmed, the rest of that half-hour stays cheap (bonus_confirmed_finish_half_hour); the next half-hour needs a fresh confirm. The battery only piggybacks; it must not be what makes the slot cheap. HC-32 28 Nov 2026: boundary carry - for the first 60 s of a half-hour the state stays on (never latched) when the same car's SMART dispatch has covered it and its draw has been at/above the threshold without a break since at least 60 s before the boundary; after 60 s the normal rule and its latch apply, and a new dispatch, a draw that dipped inside the last 60 s before the boundary, a draw that stops, or a dispatch gap still needs the fresh 60 s confirm.
+      - default_entity_id: binary_sensor.iog_battery_charge_eligible
+        unique_id: iog_battery_charge_eligible
+        name: IOG Battery Charge Eligible
+        icon: mdi:battery-charging
+        state: >-
+          {% set t = now() %}
+          {% set now_ts = as_timestamp(t) %}
+          {% set minute = t.hour * 60 + t.minute %}
+          {% set night = minute >= 1410 or minute < 330 %}
+          {% set generated = as_timestamp(state_attr('sensor.agile_import_rates_projected_feed', 'generated_at'), 0) %}
+          {# HC-32: first 120 s of a half-hour while the price sensor's per-car chain (own SMART dispatch coverage + draw) has been unbroken since
+             at least 60 s before the boundary: accept a feed generated in the previous half-hour (the half-hourly feed refresh only lands about
+             40 s after the boundary). Row, band, dispatch_planned and allowance checks are unchanged. #}
+          {% set hh_ts = (now_ts // 1800) * 1800 %}
+          {% set cb = as_timestamp(state_attr('binary_sensor.iog_battery_charge_price_eligible', 'ev1_chain_since') or '', none) %}
+          {% set cv = as_timestamp(state_attr('binary_sensor.iog_battery_charge_price_eligible', 'ev2_chain_since') or '', none) %}
+          {% set carry_ok = (now_ts - hh_ts) <= 120 and ((cb is not none and hh_ts - cb >= 60) or (cv is not none and hh_ts - cv >= 60)) %}
+          {% set cap = namespace(qualified=false) %}
+          {% for row in (state_attr('sensor.agile_import_rates_projected_feed', 'results') or []) %}
+            {% if row is mapping %}
+              {% set start = as_timestamp(row.get('valid_from'), 0) %}
+              {% set end = as_timestamp(row.get('valid_to'), 0) %}
+              {% set used = row.get('allowance_used_h_at_start') %}
+              {% if start <= now_ts < end
+                    and row.get('tariff_band') in ['dispatch_overlay', 'day_dispatch_unconfirmed']
+                    and row.get('dispatch_planned') is sameas true
+                    and used is number and used is not boolean
+                    and 0 <= used < 6
+                    and ((start <= generated <= now_ts + 60)
+                         or (carry_ok and (start - 1800) <= generated <= now_ts + 60)) %}
+                {% set cap.qualified = true %}
+              {% endif %}
+            {% endif %}
+          {% endfor %}
+          {{ is_state('binary_sensor.iog_battery_charge_price_eligible', 'on')
+             and is_state('binary_sensor.iog_battery_headroom_ok', 'on')
+             and (night or cap.qualified) }}
+        attributes:
+          price: "{{ states('binary_sensor.iog_battery_charge_price_eligible') }}"
+          headroom: "{{ states('binary_sensor.iog_battery_headroom_ok') }}"
+          tariff: "{{ states('input_select.energy_import_tariff') }}"
+          cap_rule: Current bonus half-hour requires measured/provider allowance below six hours at its start and a price feed generated within that half-hour. Missing proof withholds bonus charging. Guaranteed 23:30-05:30 night is independent of the managed-charge cap.
+
+rest:
+  # NESO Data Portal: Demand Flexibility Service requirement for today
+  # (Downwards = demand turn-down, Live only). Published same day ~10:00-12:45.
+  - resource_template: >-
+      https://api.neso.energy/api/3/action/datastore_search?resource_id=3635fd80-49d7-4d02-964d-cc8c08d50302&include_total=false&limit=96&fields=_id,From_UTC,To_UTC,Service%20Requirement%20MW&filters=%7B%22Delivery%20Date%22%3A%22{{ now().strftime('%Y-%m-%d') }}%22%2C%22Event%20Type%22%3A%22Downwards%22%2C%22Service%20Requirement%20Type%22%3A%22Live%22%7D
+    scan_interval: 900
+    timeout: 20
+    sensor:
+      - name: IOG NESO DFS Today
+        unique_id: iog_neso_dfs_today
+        icon: mdi:transmission-tower-export
+        availability: "{{ value_json is defined and (value_json.success | default(false)) }}"
+        value_template: "{{ value_json.result.records | count }}"
+        json_attributes_path: "$.result"
+        json_attributes:
+          - records
+  # Elexon BMRS loss-of-load / de-rated margin forecast (context only: no
+  # calibrated skill for session prediction).
+  - resource_template: >-
+      https://data.elexon.co.uk/bmrs/api/v1/forecast/system/loss-of-load?from={{ utcnow().strftime('%Y-%m-%dT%H:%MZ') }}&to={{ (utcnow() + timedelta(hours=24)).strftime('%Y-%m-%dT%H:%MZ') }}&format=json
+    scan_interval: 1800
+    timeout: 20
+    sensor:
+      - name: IOG Elexon Peak Derated Margin
+        unique_id: iog_elexon_peak_derated_margin
+        unit_of_measurement: GW
+        icon: mdi:gauge-low
+        availability: "{{ value_json is defined and value_json.data is defined }}"
+        value_template: >-
+          {% set ns = namespace(v=[]) %}
+          {% for r in value_json.data %}
+            {% set h = as_local(as_datetime(r.startTime)).hour %}
+            {% if 16 <= h < 20 and r.deratedMargin is number %}
+              {% set ns.v = ns.v + [r.deratedMargin] %}
+            {% endif %}
+          {% endfor %}
+          {{ ((ns.v | min) / 1000) | round(2) if ns.v else none }}

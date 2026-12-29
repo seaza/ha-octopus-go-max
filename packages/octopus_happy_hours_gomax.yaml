@@ -1,0 +1,268 @@
+# Note: Intelligent Go Max booked-Happy-Hour exception (User, 20 Nov 2026:
+# "It not just car only. It's the same as agile"; earlier "You can just
+# manually wake the cars to charge like before").
+#
+# On Go Max the house already treats a confirmed Happy Hour exactly like Agile
+# (0p confirmed_happy_hour rate rows; battery, hot water and heating planners
+# exempt those rows from the Go Max gates). Only the EV stack is suppressed, by
+# the EV handover: Octopus-managed flags (binary_sensor.iog_ev_planner_may_command_*
+# off), the Tesla API lockout, agile_ev_auto_control_enabled off and the Agile
+# EV automations switched off. For a booked Happy Hour only (6 min before start,
+# for the Agile pre-slot wake, until 3 min after end, for the Agile end-of-slot
+# stop) this package puts those controls back to their Agile values, then
+# restores exactly what was there before. Outside that window it never touches
+# the cars or the flags. No effect on Agile. Tesla API cost guards still apply.
+input_boolean:
+  grok_gomax_hh_exception_active:
+    name: Go Max Happy Hour EV exception active
+    icon: mdi:party-popper
+
+input_text:
+  grok_gomax_hh_restore:
+    name: Go Max Happy Hour EV exception restore snapshot
+    max: 255
+
+input_datetime:
+  grok_gomax_hh_until:
+    name: Go Max Happy Hour EV exception until
+    has_date: true
+    has_time: true
+
+template:
+  - binary_sensor:
+      - default_entity_id: binary_sensor.grok_gomax_hh_window
+        unique_id: grok_gomax_hh_window
+        name: Go Max Happy Hour EV Window
+        icon: mdi:party-popper
+        state: >-
+          {% set ns = namespace(hit=false) %}
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set now_ts = as_timestamp(now()) %}
+            {% set disp = namespace(rows=[]) %}
+            {% for s in states.binary_sensor if s.entity_id.startswith('binary_sensor.octopus_energy_') and s.entity_id.endswith('_intelligent_dispatching') %}
+              {% for key in ['planned_dispatches', 'started_dispatches'] %}
+                {% set rows = s.attributes.get(key) %}
+                {% if rows is iterable and rows is not string %}
+                  {% for r in rows %}
+                    {% set a = as_timestamp(r.start, 0) %}{% set b = as_timestamp(r.end, 0) %}
+                    {% if a and b and b > a %}{% set disp.rows = disp.rows + [[a, b]] %}{% endif %}
+                  {% endfor %}
+                {% endif %}
+              {% endfor %}
+            {% endfor %}
+            {% for e in (state_attr('sensor.agile_happy_hours_selector', 'confirmed_happy_hours') or []) %}
+              {% set s0 = as_timestamp(e.start, 0) %}{% set e0 = as_timestamp(e.end, 0) %}
+              {% if (e.event_type | default('WEEKEND_HAPPY_HOUR')) == 'WEEKEND_HAPPY_HOUR' and s0 and e0 > s0 and now_ts < e0 %}
+                {% if now_ts >= s0 %}
+                  {% set ns.hit = true %}
+                {% elif now_ts >= s0 - 360 %}
+                  {% set clash = namespace(v=false) %}
+                  {% for r in disp.rows %}{% if r[0] < s0 and now_ts < r[1] %}{% set clash.v = true %}{% endif %}{% endfor %}
+                  {% if not clash.v %}{% set ns.hit = true %}{% endif %}
+                {% endif %}
+              {% endif %}
+            {% endfor %}
+          {% endif %}
+          {{ ns.hit }}
+        attributes:
+          event_end: >-
+            {% set now_ts = as_timestamp(now()) %}
+            {% set ns = namespace(v=none) %}
+            {% for e in (state_attr('sensor.agile_happy_hours_selector', 'confirmed_happy_hours') or []) %}
+              {% set s0 = as_timestamp(e.start, 0) %}{% set e0 = as_timestamp(e.end, 0) %}
+              {% if s0 and e0 > s0 and s0 - 360 <= now_ts < e0 and ns.v is none %}{% set ns.v = e0 %}{% endif %}
+            {% endfor %}
+            {{ ns.v }}
+          rule: Go Max only. Booked Happy Hour from 6 min before start (no lead if an Octopus dispatch runs into it) to its end; exception held until 3 min after end.
+
+automation:
+  - id: grok_gomax_hh_exception_start
+    alias: Go Max Happy Hour - Hand EVs to Agile control for booked hour
+    description: Booked Happy Hour on Intelligent Go Max only. Puts the EV controls back to their Agile values so the unchanged Agile Happy Hour path (wake, charge, stop) runs. Snapshot first; the end automation restores it.
+    mode: single
+    max_exceeded: silent
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.grok_gomax_hh_window
+        to: "on"
+      - platform: time_pattern
+        minutes: "/1"
+      - platform: homeassistant
+        event: start
+    condition:
+      - condition: state
+        entity_id: binary_sensor.grok_gomax_hh_window
+        state: "on"
+      - condition: state
+        entity_id: input_boolean.grok_gomax_hh_exception_active
+        state: "off"
+      - condition: state
+        entity_id: input_select.energy_import_tariff
+        state: Intelligent Go Max
+      - condition: template
+        value_template: "{{ (state_attr('binary_sensor.grok_gomax_hh_window', 'event_end') | float(0)) > as_timestamp(now()) }}"
+    variables:
+      autos: &grok_hh_autos
+        - automation.agile_energy_ev_auto_charge_controller
+        - automation.agile_ev_preslot_wake_and_start_notify
+        - automation.agile_energy_ev_zero_amp_zone_guard
+        - automation.agile_ev_withdraw_commitment_dropped_by_plan
+        - automation.agile_energy_ev_unplanned_charge_watchdog
+        - automation.agile_energy_ev_charge_now_cleanup
+        - automation.agile_ev_immediate_input_control
+      until_ts: "{{ (state_attr('binary_sensor.grok_gomax_hh_window', 'event_end') | float(0)) + 180 }}"
+      # HC-96: EV1 is only handed to Agile control when it is home (tracker home or its VIN on either Wall Connector); away it stays Octopus-managed.
+      ev1_home: >-
+        {{ is_state('device_tracker.ev1_location', 'home')
+           or states('sensor.wall_connector_vehicle') == 'YOUR_EV1_VIN'
+           or states('sensor.wall_connector_vehicle_2') == 'YOUR_EV1_VIN' }}
+      snapshot: >-
+        mb={{ states('input_boolean.iog_octopus_managed_ev1') }};mv={{ states('input_boolean.iog_octopus_managed_ev2') }};lk={{ states('input_boolean.agile_tesla_api_lockout') }};ac={{ states('input_boolean.agile_ev_auto_control_enabled') }};a={% for a in autos %}{{ '1' if is_state(a, 'on') else '0' }}{% endfor %}
+    action:
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.grok_gomax_hh_restore
+        data:
+          value: "{{ snapshot }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.grok_gomax_hh_until
+        data:
+          timestamp: "{{ until_ts }}"
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.grok_gomax_hh_exception_active
+      # Same order as an Agile day: planner owns the cars, API unlocked, auto control on.
+      - if:
+          - condition: template
+            value_template: "{{ ev1_home | bool }}"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id:
+                - input_boolean.iog_octopus_managed_ev1
+                - input_boolean.agile_tesla_api_lockout
+        else:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.agile_tesla_api_lockout
+      - if:
+          - condition: state
+            entity_id: input_boolean.evplan_ev2_present
+            state: "on"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.iog_octopus_managed_ev2
+      - action: automation.turn_on
+        target:
+          entity_id: "{{ autos }}"
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.agile_ev_auto_control_enabled
+      - action: logbook.log
+        data:
+          name: Go Max Happy Hour
+          entity_id: input_boolean.grok_gomax_hh_exception_active
+          message: "Booked Happy Hour (EV1 {{ 'handed to Agile, home' if ev1_home | bool else 'left with Octopus, away' }}): EVs on Agile control until {{ (until_ts | float) | timestamp_custom('%a %H:%M', true) }}. Restore snapshot {{ snapshot }}"
+
+  - id: grok_gomax_hh_exception_end
+    alias: Go Max Happy Hour - Return EVs to Octopus after booked hour
+    description: After the booked hour (or if the tariff leaves Go Max), let the Agile end-of-slot stop finish, stop any car still drawing at the day rate via the same Agile stop script, then restore the pre-hour snapshot exactly.
+    mode: single
+    max_exceeded: silent
+    trigger:
+      - platform: time_pattern
+        minutes: "/1"
+      - platform: homeassistant
+        event: start
+      - platform: state
+        entity_id: input_select.energy_import_tariff
+    condition:
+      - condition: state
+        entity_id: input_boolean.grok_gomax_hh_exception_active
+        state: "on"
+      - condition: template
+        value_template: >-
+          {{ as_timestamp(now()) >= as_timestamp(states('input_datetime.grok_gomax_hh_until'), 0)
+             or not is_state('input_select.energy_import_tariff', 'Intelligent Go Max') }}
+    variables:
+      autos: *grok_hh_autos
+      snap: "{{ states('input_text.grok_gomax_hh_restore') }}"
+      parsed: >-
+        {% set d = namespace(mb='on', mv='on', lk='on', ac='off', a='0000000') %}
+        {% for part in snap.split(';') %}{% set kv = part.split('=') %}
+          {% if kv | count == 2 %}
+            {% if kv[0] == 'mb' and kv[1] in ['on','off'] %}{% set d.mb = kv[1] %}{% endif %}
+            {% if kv[0] == 'mv' and kv[1] in ['on','off'] %}{% set d.mv = kv[1] %}{% endif %}
+            {% if kv[0] == 'lk' and kv[1] in ['on','off'] %}{% set d.lk = kv[1] %}{% endif %}
+            {% if kv[0] == 'ac' and kv[1] in ['on','off'] %}{% set d.ac = kv[1] %}{% endif %}
+            {% if kv[0] == 'a' and kv[1] | length == autos | count %}{% set d.a = kv[1] %}{% endif %}
+          {% endif %}
+        {% endfor %}
+        {{ {'mb': d.mb, 'mv': d.mv, 'lk': d.lk, 'ac': d.ac, 'a': d.a} }}
+      cheap_now: >-
+        {% set l = now() %}{% set m = l.hour * 60 + l.minute %}
+        {% set ns = namespace(v=(m >= 1410 or m < 330)) %}
+        {% set now_ts = as_timestamp(now()) %}
+        {% for s in states.binary_sensor if s.entity_id.startswith('binary_sensor.octopus_energy_') and s.entity_id.endswith('_intelligent_dispatching') %}
+          {% for key in ['planned_dispatches', 'started_dispatches'] %}
+            {% set rows = s.attributes.get(key) %}
+            {% if rows is iterable and rows is not string %}
+              {% for r in rows %}{% if as_timestamp(r.start, 0) <= now_ts < as_timestamp(r.end, 0) %}{% set ns.v = true %}{% endif %}{% endfor %}
+            {% endif %}
+          {% endfor %}
+        {% endfor %}
+        {{ ns.v }}
+    action:
+      # Agile's own end-of-slot stop (controller slot_off + unplanned watchdog)
+      # has had 3 minutes. Belt and braces, same Agile stop path, day rate only.
+      - if:
+          - condition: template
+            value_template: "{{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max') and not cheap_now | bool and (states('sensor.ev1_charger_power_2') | float(0) > 0.2 or is_state('switch.ev1_charge', 'on')) }}"
+        then:
+          - action: script.agile_tesla_ev1_stop_charge
+            continue_on_error: true
+            data:
+              reason: scheduled slot stop
+      - if:
+          - condition: template
+            value_template: "{{ is_state('input_boolean.evplan_ev2_present', 'on') and is_state('input_select.energy_import_tariff', 'Intelligent Go Max') and not cheap_now | bool and (states('sensor.charger_power_2') | float(0) > 0.2 or is_state('switch.charge', 'on')) }}"
+        then:
+          - action: script.agile_tesla_ev2_stop_charge
+            continue_on_error: true
+            data:
+              reason: scheduled slot stop
+      - delay: "00:00:30"
+      # Restore: ownership first (so no Agile command can follow), then the rest.
+      - action: "input_boolean.turn_{{ parsed.mb }}"
+        target:
+          entity_id: input_boolean.iog_octopus_managed_ev1
+      - if:
+          - condition: state
+            entity_id: input_boolean.evplan_ev2_present
+            state: "on"
+        then:
+          - action: "input_boolean.turn_{{ parsed.mv }}"
+            target:
+              entity_id: input_boolean.iog_octopus_managed_ev2
+      - action: "input_boolean.turn_{{ parsed.ac }}"
+        target:
+          entity_id: input_boolean.agile_ev_auto_control_enabled
+      - action: "input_boolean.turn_{{ parsed.lk }}"
+        target:
+          entity_id: input_boolean.agile_tesla_api_lockout
+      - repeat:
+          for_each: "{{ range(autos | count) | list }}"
+          sequence:
+            - action: "{{ 'automation.turn_on' if parsed.a[repeat.item] == '1' else 'automation.turn_off' }}"
+              target:
+                entity_id: "{{ autos[repeat.item] }}"
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.grok_gomax_hh_exception_active
+      - action: logbook.log
+        data:
+          name: Go Max Happy Hour
+          entity_id: input_boolean.grok_gomax_hh_exception_active
+          message: "Happy Hour over: EV controls restored ({{ snap }})."

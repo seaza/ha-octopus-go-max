@@ -1,0 +1,291 @@
+# Shared input helpers and portable compatibility scripts.
+# The API logging and stop-charging scripts replace larger installation-specific scripts.
+input_boolean:
+  agile_generation_coordinator_active:
+    name: Agile Generation Coordinator Active
+    initial: false
+    icon: mdi:source-commit
+  agile_control_paused:
+    name: Agile Control Paused
+    icon: mdi:pause-circle-outline
+  agile_energy_live_mode:
+    name: Agile Energy Live Mode
+    icon: mdi:lightning-bolt-circle
+  agile_startup_plan_hold:
+    name: Agile Startup Plan Hold
+    icon: mdi:pause-circle
+  agile_ev_auto_control_enabled:
+    name: Agile EV Auto Control Enabled
+    icon: mdi:auto-mode
+  agile_ev_ev1_last_home:
+    name: Agile EV EV1 Last Home
+    icon: mdi:home-map-marker
+  agile_ev_ev2_last_home:
+    name: Agile EV EV2 Last Home
+    icon: mdi:home-map-marker
+  agile_tesla_api_lockout:
+    name: Agile Tesla API Local Lockout
+    icon: mdi:car-off
+  agile_savings_sessions_export_optimisation_enabled:
+    name: Agile Savings Sessions Export Optimisation Enabled
+    initial: true
+    icon: mdi:transmission-tower-export
+  agile_ev_ev1_stop_episode:
+    name: Agile EV EV1 Stop Episode
+    icon: mdi:shield-car
+  agile_ev_ev2_stop_episode:
+    name: Agile EV EV2 Stop Episode
+    icon: mdi:shield-car
+  agile_generation_coordinator_authoritative:
+    name: Agile Generation Coordinator Authoritative
+    initial: true
+    icon: mdi:source-branch-sync
+input_number:
+  agile_ev_battery_capacity_kwh:
+    name: Agile EV Battery Capacity
+    min: 40
+    max: 120
+    step: 1
+    mode: box
+    unit_of_measurement: kWh
+    icon: mdi:car-battery
+  agile_ev2_battery_capacity_kwh:
+    name: Agile EV2 Battery Capacity
+    min: 40
+    max: 120
+    step: 1
+    mode: box
+    unit_of_measurement: kWh
+    icon: mdi:car-battery
+  agile_ev_ev1_persistent_soc:
+    name: Agile EV EV1 Persistent SOC
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+    unit_of_measurement: '%'
+    icon: mdi:car-battery
+  agile_ev_ev2_persistent_soc:
+    name: Agile EV EV2 Persistent SOC
+    min: 0
+    max: 100
+    step: 1
+    mode: box
+    unit_of_measurement: '%'
+    icon: mdi:car-battery
+  agile_ev_charger_power_kw:
+    name: Agile EV Shared Site Charger Power
+    min: 1
+    max: 11
+    step: 0.1
+    mode: box
+    unit_of_measurement: kW
+    icon: mdi:ev-station
+  agile_ev_ev2_wake_confirmed_fail_count:
+    name: Agile EV EV2 Wake Confirmed Fail Count
+    min: 0
+    max: 30
+    step: 1
+    initial: 0
+    mode: box
+    icon: mdi:counter
+  agile_ev_ev1_wake_confirmed_fail_count:
+    name: Agile EV EV1 Wake Confirmed Fail Count
+    min: 0
+    max: 30
+    step: 1
+    initial: 0
+    mode: box
+    icon: mdi:counter
+  agile_ev_ev2_wake_unavailable_count:
+    name: Agile EV EV2 Wake Button Unavailable Count
+    min: 0
+    max: 30
+    step: 1
+    initial: 0
+    mode: box
+    icon: mdi:counter
+  agile_ev_ev1_wake_unavailable_count:
+    name: Agile EV EV1 Wake Button Unavailable Count
+    min: 0
+    max: 30
+    step: 1
+    initial: 0
+    mode: box
+    icon: mdi:counter
+  iog_ev_share_a:
+    name: EV current share
+    min: 6
+    max: 32
+    step: 1
+    unit_of_measurement: A
+    mode: box
+  iog_site_fuse_budget_a:
+    name: Site fuse budget
+    min: 10
+    max: 100
+    step: 1
+    unit_of_measurement: A
+    mode: box
+input_datetime:
+  agile_ev_force_data_refresh_last_requested:
+    name: Agile EV Force Data Refresh Last Requested
+    has_date: true
+    has_time: true
+    initial: '1970-01-01 00:00:00'
+    icon: mdi:car-clock
+  agile_ev_charge_start_retry_last_sent:
+    name: Agile EV Charge Start Retry Last Sent
+    has_date: true
+    has_time: true
+    initial: '1970-01-01 00:00:00'
+    icon: mdi:ev-station
+  agile_ev_schedule_notification_last_sent:
+    name: Agile EV Schedule Notification Last Sent
+    has_date: true
+    has_time: true
+    icon: mdi:bell-clock
+  agile_ev_ev1_persistent_soc_updated:
+    name: Agile EV EV1 Persistent SOC Updated
+    has_date: true
+    has_time: true
+    icon: mdi:car-clock
+  agile_ev_ev2_persistent_soc_updated:
+    name: Agile EV EV2 Persistent SOC Updated
+    has_date: true
+    has_time: true
+    icon: mdi:car-clock
+  agile_ev_ev1_context_updated:
+    name: Agile EV EV1 Context Updated
+    has_date: true
+    has_time: true
+    icon: mdi:map-clock
+  agile_ev_ev2_context_updated:
+    name: Agile EV EV2 Context Updated
+    has_date: true
+    has_time: true
+    icon: mdi:map-clock
+  agile_ev_ev2_wake_last_attempt:
+    name: Agile EV EV2 Wake Last Attempt
+    has_date: true
+    has_time: true
+    initial: '1970-01-01 00:00:00'
+    icon: mdi:alarm
+  agile_ev_ev1_wake_last_attempt:
+    name: Agile EV EV1 Wake Last Attempt
+    has_date: true
+    has_time: true
+    initial: '1970-01-01 00:00:00'
+    icon: mdi:alarm
+script:
+  agile_notify_user_phone:
+    alias: Agile Notify User Phone
+    mode: queued
+    fields:
+      title:
+        description: Notification title
+      message:
+        description: Notification message
+      tag:
+        description: Optional mobile app tag
+    sequence:
+    - condition: template
+      value_template: '{{ message | default('''', true) | trim != '''' }}'
+    - action: notify.mobile_app_your_phone
+      data:
+        title: '{{ title | default(''Agile Energy'', true) }}'
+        message: '{{ message }}'
+        data:
+          tag: '{{ tag | default(''agile-energy'', true) }}'
+  agile_tesla_api_record_call:
+    alias: Record EV charging command
+    mode: queued
+    max: 20
+    fields:
+      command_signature:
+        description: Command identifier
+      reason:
+        description: Reason for the command
+      estimated_cost:
+        description: Optional estimated command cost
+    sequence:
+    - action: logbook.log
+      data:
+        name: EV commands
+        message: '{{ command_signature | default('''') }}: {{ reason | default('''') }}'
+  agile_tesla_ev1_stop_charge:
+    alias: EV1 stop charging
+    mode: queued
+    fields:
+      force:
+        description: Send a stop even if the car is not reporting charging
+      reason:
+        description: Reason for stopping
+    sequence:
+    - condition: state
+      entity_id: input_boolean.agile_control_paused
+      state: 'off'
+    - condition: state
+      entity_id: binary_sensor.agile_tesla_api_command_allowed
+      state: 'on'
+    - condition: state
+      entity_id: binary_sensor.iog_ev_planner_may_command_ev1
+      state: 'on'
+    - condition: template
+      value_template: '{{ is_state(''switch.ev1_charge'',''on'') or (force | default(false) | bool and is_state(''switch.ev1_charge'',''off''))
+        }}'
+    - action: script.agile_tesla_api_record_call
+      continue_on_error: true
+      data:
+        command_signature: ev1_stop_charge
+        reason: '{{ reason | default(''stop charging'') }}'
+    - action: switch.turn_off
+      target:
+        entity_id: switch.ev1_charge
+      continue_on_error: true
+  agile_tesla_ev2_stop_charge:
+    alias: EV2 stop charging
+    mode: queued
+    fields:
+      force:
+        description: Send a stop even if the car is not reporting charging
+      reason:
+        description: Reason for stopping
+    sequence:
+    - condition: state
+      entity_id: input_boolean.evplan_ev2_present
+      state: 'on'
+    - condition: state
+      entity_id: input_boolean.agile_control_paused
+      state: 'off'
+    - condition: state
+      entity_id: binary_sensor.agile_tesla_api_command_allowed
+      state: 'on'
+    - condition: state
+      entity_id: binary_sensor.iog_ev_planner_may_command_ev2
+      state: 'on'
+    - condition: template
+      value_template: '{{ is_state(''switch.charge'',''on'') or (force | default(false) | bool and is_state(''switch.charge'',''off''))
+        }}'
+    - action: script.agile_tesla_api_record_call
+      continue_on_error: true
+      data:
+        command_signature: ev2_stop_charge
+        reason: '{{ reason | default(''stop charging'') }}'
+    - action: switch.turn_off
+      target:
+        entity_id: switch.charge
+      continue_on_error: true
+input_text:
+  agile_generation_publication_ack:
+    name: Agile Generation Publication Acknowledgement
+    max: 255
+    icon: mdi:check-decagram
+template:
+- binary_sensor:
+  - name: Agile Tesla API Command Allowed
+    unique_id: agile_tesla_api_command_allowed
+    default_entity_id: binary_sensor.agile_tesla_api_command_allowed
+    icon: mdi:shield-check
+    state: '{{ is_state(''input_boolean.agile_tesla_api_lockout'', ''off'') and is_state(''input_boolean.agile_control_paused'',
+      ''off'') }}'

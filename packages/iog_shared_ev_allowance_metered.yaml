@@ -1,0 +1,12 @@
+command_line:
+  - sensor:
+      name: IOG EV Shared Allowance Metered Feed
+      unique_id: iog_ev_shared_allowance_metered_feed
+      command: python3 /config/scripts/agile_shared_ev_allowance.py
+      command_timeout: 15
+      scan_interval: 60
+      value_template: "{{ value_json.status }}"
+      json_attributes:
+        - observed_at
+        - period_start
+        - used_seconds

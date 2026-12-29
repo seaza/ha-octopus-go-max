@@ -1,0 +1,1013 @@
+# IOG EV handover package (staged 19 Nov 2026, OFFLINE — do not deploy without User's go).
+#
+# Slots onto input_select.energy_import_tariff (Agile | Intelligent Go Max) from
+# the tariff-switch package. This file does not modify that selector, the
+# projected import feed, or agile_energy_management.yaml.
+#
+# Safe defaults: both octopus_managed flags are off, preference writes are on
+# but no-op until devices exist, fuse shed is advisory only. Agile behaviour
+# is unchanged until a per-car flag is turned on at linking time.
+#
+# Entity prefix: iog_* (new). Does not redefine existing agile_* entities.
+
+input_boolean:
+  iog_octopus_managed_ev1:
+    name: IOG Octopus Managed - EV1
+    icon: mdi:octopus
+    # initial omitted so a later reload does not overwrite a linking-time flip
+  iog_octopus_managed_ev2:
+    name: IOG Octopus Managed - EV2
+    icon: mdi:octopus
+  iog_ev_preference_write_enabled:
+    name: IOG EV Preference Write Enabled
+    icon: mdi:upload
+  iog_fuse_shed_enabled:
+    name: IOG Fuse Shed Enabled
+    icon: mdi:fuse-alert
+    initial: false
+  iog_bonus_stack_enabled:
+    name: IOG Bonus Slot Load Shift Enabled
+    icon: mdi:chart-timeline-variant
+    initial: true
+
+input_number:
+  iog_ev_ev1_octopus_target_soc:
+    name: IOG EV1 Octopus Target SoC
+    min: 50
+    max: 100
+    step: 1
+    mode: slider
+    unit_of_measurement: "%"
+    icon: mdi:battery-charging
+    # initial removed at deploy (maintainer 19 Nov): a reload must not reset this and push it to Octopus.
+  iog_ev_ev2_octopus_target_soc:
+    name: IOG EV2 Octopus Target SoC
+    min: 50
+    max: 100
+    step: 1
+    mode: slider
+    unit_of_measurement: "%"
+    icon: mdi:battery-charging
+    # initial removed at deploy (maintainer 19 Nov): a reload must not reset this and push it to Octopus.
+  iog_fuse_budget_a:
+    name: IOG Fuse Budget
+    min: 40
+    max: 100
+    step: 1
+    mode: box
+    unit_of_measurement: A
+    icon: mdi:fuse
+    initial: 80
+  iog_fuse_shed_a:
+    name: IOG Fuse Shed Threshold
+    min: 50
+    max: 100
+    step: 1
+    mode: box
+    unit_of_measurement: A
+    icon: mdi:fuse-alert
+    initial: 85
+  iog_ev_draw_confirm_kw:
+    name: IOG EV Draw Confirm Threshold
+    min: 0.2
+    max: 5
+    step: 0.1
+    mode: box
+    unit_of_measurement: kW
+    icon: mdi:lightning-bolt
+    initial: 1
+  iog_allowance_hours:
+    name: IOG Smart Charge Allowance
+    min: 1
+    max: 12
+    step: 0.5
+    mode: box
+    unit_of_measurement: h
+    icon: mdi:timer-sand
+    initial: 6
+
+input_datetime:
+  iog_ev_ev1_octopus_ready_by:
+    name: IOG EV1 Octopus Ready By
+    has_date: false
+    has_time: true
+    icon: mdi:clock-check
+    # initial removed at deploy (maintainer 19 Nov): a reload must not reset this and push it to Octopus.
+  iog_ev_ev2_octopus_ready_by:
+    name: IOG EV2 Octopus Ready By
+    has_date: false
+    has_time: true
+    icon: mdi:clock-check
+    # initial removed at deploy (maintainer 19 Nov): a reload must not reset this and push it to Octopus.
+  iog_ev_ev1_pref_last_write:
+    name: IOG EV1 Preference Last Write
+    has_date: true
+    has_time: true
+  iog_ev_ev2_pref_last_write:
+    name: IOG EV2 Preference Last Write
+    has_date: true
+    has_time: true
+
+input_text:
+  # Live devices observed 19 Nov 2026 19:22 GMT after both Teslas were linked
+  # (Tesla Wall Connector, power-shared, TESLA_V2). Omit initial so Home
+  # Assistant restores a later remapped ID after a restart:
+  #   EV1  your_octopus_ev1_device_id  (target 80%, ready 09:00)
+  #   EV2 your_octopus_ev2_device_id  (target 100%, ready 12:00)
+  iog_ev_ev1_octopus_device_id:
+    name: IOG EV1 Octopus Device Id
+    max: 120
+    icon: mdi:identifier
+  iog_ev_ev2_octopus_device_id:
+    name: IOG EV2 Octopus Device Id
+    max: 120
+    icon: mdi:identifier
+  iog_ev_ev1_pref_last_signature:
+    name: IOG EV1 Preference Last Signature
+    max: 255
+  iog_ev_ev2_pref_last_signature:
+    name: IOG EV2 Preference Last Signature
+    max: 255
+  iog_ev_device_map_json:
+    name: IOG EV Device Map JSON
+    max: 255
+    initial: "{}"
+    icon: mdi:code-json
+
+template:
+  - binary_sensor:
+      - default_entity_id: binary_sensor.iog_import_tariff_is_go_max
+        unique_id: iog_import_tariff_is_go_max
+        name: IOG Import Tariff Is Go Max
+        icon: mdi:swap-horizontal-bold
+        state: "{{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max') }}"
+        attributes:
+          tariff_mode: "{{ states('input_select.energy_import_tariff') }}"
+          fallback_agile: "{{ states('input_select.energy_import_tariff') not in ['Agile', 'Intelligent Go Max'] }}"
+          export_tariff: Agile Outgoing
+      - default_entity_id: binary_sensor.iog_ev_planner_may_command_ev1
+        unique_id: iog_ev_planner_may_command_ev1
+        name: IOG EV Planner May Command EV1
+        icon: mdi:car-key
+        state: >-
+          {{ not (is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+                  and is_state('input_boolean.iog_octopus_managed_ev1', 'on')) }}
+        attributes:
+          car: ev1
+          control_owner: >-
+            {{ 'octopus' if is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+               and is_state('input_boolean.iog_octopus_managed_ev1', 'on') else 'planner' }}
+          tariff_mode: "{{ states('input_select.energy_import_tariff') }}"
+          octopus_managed: "{{ is_state('input_boolean.iog_octopus_managed_ev1', 'on') }}"
+      - default_entity_id: binary_sensor.iog_ev_planner_may_command_ev2
+        unique_id: iog_ev_planner_may_command_ev2
+        name: IOG EV Planner May Command EV2
+        icon: mdi:car-key
+        state: >-
+          {{ not (is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+                  and is_state('input_boolean.iog_octopus_managed_ev2', 'on')) }}
+        attributes:
+          car: ev2
+          control_owner: >-
+            {{ 'octopus' if is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+               and is_state('input_boolean.iog_octopus_managed_ev2', 'on') else 'planner' }}
+          tariff_mode: "{{ states('input_select.energy_import_tariff') }}"
+          octopus_managed: "{{ is_state('input_boolean.iog_octopus_managed_ev2', 'on') }}"
+      - default_entity_id: binary_sensor.iog_ev_any_octopus_managed
+        unique_id: iog_ev_any_octopus_managed
+        name: IOG EV Any Octopus Managed
+        icon: mdi:octopus
+        state: >-
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and (is_state('input_boolean.iog_octopus_managed_ev1', 'on')
+                  or is_state('input_boolean.iog_octopus_managed_ev2', 'on')) }}
+      - default_entity_id: binary_sensor.iog_in_night_window
+        unique_id: iog_in_night_window
+        name: IOG In Night Window
+        icon: mdi:weather-night
+        state: >-
+          {% set m = now().hour * 60 + now().minute %}
+          {{ m >= 1410 or m < 330 }}
+        attributes:
+          window_local: 23:30-05:30 Europe/London
+          rate_p: 6.5
+      - default_entity_id: binary_sensor.iog_ev_ev1_drawing
+        unique_id: iog_ev_ev1_drawing
+        name: IOG EV EV1 Drawing
+        icon: mdi:ev-plug-type2
+        state: >-
+          {% set thresh = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+          {% set p = states('sensor.evplan_ev1_wc_power') | float(0) %}
+          {% set car_p = states('sensor.ev1_charger_power_2') | float(0) %}
+          {{ [p, car_p] | max >= thresh
+             or states('sensor.ev1_charging') | lower in ['charging', 'starting'] }}
+        attributes:
+          wall_connector: "{{ states('sensor.evplan_ev1_wc_connector') }}"
+          vin: YOUR_EV1_VIN
+          car_power_kw: "{{ states('sensor.ev1_charger_power_2') | float(0) | round(3) }}"
+          wc_power_kw: "{{ states('sensor.evplan_ev1_wc_power') | float(0) | round(3) }}"
+      - default_entity_id: binary_sensor.iog_ev_ev2_drawing
+        unique_id: iog_ev_ev2_drawing
+        name: IOG EV EV2 Drawing
+        icon: mdi:ev-plug-type2
+        state: >-
+          {% set thresh = states('input_number.iog_ev_draw_confirm_kw') | float(1) %}
+          {% set p = states('sensor.evplan_ev2_wc_power') | float(0) %}
+          {% set car_p = states('sensor.charger_power_2') | float(0) %}
+          {{ [p, car_p] | max >= thresh
+             or states('sensor.charging') | lower in ['charging', 'starting'] }}
+        attributes:
+          wall_connector: "{{ states('sensor.evplan_ev2_wc_connector') }}"
+          car_power_kw: "{{ states('sensor.charger_power_2') | float(0) | round(3) }}"
+          wc_power_kw: "{{ states('sensor.evplan_ev2_wc_power') | float(0) | round(3) }}"
+      - default_entity_id: binary_sensor.iog_ev_any_drawing
+        unique_id: iog_ev_any_drawing
+        name: IOG EV Any Drawing
+        icon: mdi:ev-station
+        state: "{{ is_state('binary_sensor.iog_ev_ev1_drawing', 'on') or is_state('binary_sensor.iog_ev_ev2_drawing', 'on') }}"
+        attributes:
+          combined_kw: >-
+            {{ ([states('sensor.ev1_charger_power_2') | float(0), states('sensor.evplan_ev1_wc_power') | float(0)] | max)
+               + ([states('sensor.charger_power_2') | float(0), states('sensor.evplan_ev2_wc_power') | float(0)] | max) }}
+      - default_entity_id: binary_sensor.iog_bonus_dispatch_confirmed_cheap
+        unique_id: iog_bonus_dispatch_confirmed_cheap
+        name: IOG Bonus Dispatch Confirmed Cheap
+        icon: mdi:cash-check
+        # Per car, no HA allowance cap (User 19 Nov 2026: Octopus plans each
+        # car). Outside 23:30-05:30 the house is cheap while a car is inside ITS
+        # OWN started SMART dispatch AND that same car is drawing (its own Wall
+        # Connector / Tesla charger power or Tesla charging state). User 20 Nov
+        # 2026: "if the car starts charging in the slot the whole slot is cheap
+        # even if the car stops charging" -> once that car's in-dispatch draw has
+        # lasted 60 s (debounce) the rest of the half-hour stays cheap
+        # (latched_hh_iso); it resets at the half-hour boundary. Go Max only.
+        state: >-
+          {% set n = now() %}
+          {% set hh = n.replace(minute=(0 if n.minute < 30 else 30), second=0, microsecond=0) %}
+          {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+          {% set ev1_ok = (state_attr('sensor.iog_ev_dispatches_ev1', 'started_smart') | bool(false))
+                            and is_state('binary_sensor.iog_ev_ev1_drawing', 'on') %}
+          {% set ev2_ok = (state_attr('sensor.iog_ev_dispatches_ev2', 'started_smart') | bool(false))
+                             and is_state('binary_sensor.iog_ev_ev2_drawing', 'on') %}
+          {% if is_state('binary_sensor.iog_in_night_window', 'on') %}
+            false
+          {% elif not is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            false
+          {% elif not is_state('input_boolean.iog_bonus_stack_enabled', 'on') %}
+            false
+          {% else %}
+            {{ ev1_ok or ev2_ok or a.get('latched_hh_iso', '') == hh.isoformat() }}
+          {% endif %}
+        attributes:
+          rule: Night window is already cheap. Outside 23:30-05:30, cheap while a car is inside its own started SMART dispatch and that same car is drawing; once that in-dispatch draw has lasted 60 s the rest of that half-hour stays cheap even if the car stops (User 20 Nov 2026). No HA allowance cap (Octopus plans each car). Boost/bump is never cheap.
+          debounce_seconds: 60
+          ev1_draw_since: >-
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% if (state_attr('sensor.iog_ev_dispatches_ev1', 'started_smart') | bool(false)) and is_state('binary_sensor.iog_ev_ev1_drawing', 'on') %}{{ a.get('ev1_draw_since') or now().isoformat() }}{% endif %}
+          ev2_draw_since: >-
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% if (state_attr('sensor.iog_ev_dispatches_ev2', 'started_smart') | bool(false)) and is_state('binary_sensor.iog_ev_ev2_drawing', 'on') %}{{ a.get('ev2_draw_since') or now().isoformat() }}{% endif %}
+          latched_hh_iso: >-
+            {% set n = now() %}
+            {% set now_ts = as_timestamp(n) %}
+            {% set hh = n.replace(minute=(0 if n.minute < 30 else 30), second=0, microsecond=0) %}
+            {% set hh_ts = as_timestamp(hh) %}
+            {% set a = this.attributes if this is defined and this.attributes is defined else {} %}
+            {% macro held(on, since) -%}
+              {% set s = as_timestamp(since, none) if since else none %}
+              {{ on and s is not none and (now_ts - ([s, hh_ts] | max)) >= 60 }}
+            {%- endmacro %}
+            {% set ev1_on = (state_attr('sensor.iog_ev_dispatches_ev1', 'started_smart') | bool(false)) and is_state('binary_sensor.iog_ev_ev1_drawing', 'on') %}
+            {% set ev2_on = (state_attr('sensor.iog_ev_dispatches_ev2', 'started_smart') | bool(false)) and is_state('binary_sensor.iog_ev_ev2_drawing', 'on') %}
+            {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+                  and not is_state('binary_sensor.iog_in_night_window', 'on')
+                  and is_state('input_boolean.iog_bonus_stack_enabled', 'on')
+                  and (a.get('latched_hh_iso', '') == hh.isoformat()
+                       or held(ev1_on, a.get('ev1_draw_since', '')) | trim == 'True'
+                       or held(ev2_on, a.get('ev2_draw_since', '')) | trim == 'True') %}{{ hh.isoformat() }}{% endif %}
+          ev1_confirmed: >-
+            {{ (state_attr('sensor.iog_ev_dispatches_ev1', 'started_smart') | bool(false))
+               and is_state('binary_sensor.iog_ev_ev1_drawing', 'on') }}
+          ev2_confirmed: >-
+            {{ (state_attr('sensor.iog_ev_dispatches_ev2', 'started_smart') | bool(false))
+               and is_state('binary_sensor.iog_ev_ev2_drawing', 'on') }}
+      - default_entity_id: binary_sensor.iog_ev_smart_dispatch_started
+        unique_id: iog_ev_smart_dispatch_started
+        name: IOG EV Smart Dispatch Started
+        icon: mdi:calendar-start
+        state: >-
+          {% set ev1 = state_attr('sensor.iog_ev_dispatches_ev1', 'started_smart') | bool(false) %}
+          {% set ev2 = state_attr('sensor.iog_ev_dispatches_ev2', 'started_smart') | bool(false) %}
+          {{ ev1 or ev2 }}
+      - default_entity_id: binary_sensor.iog_ev_dispatch_miss_ev1
+        unique_id: iog_ev_dispatch_miss_ev1
+        name: IOG EV Dispatch Miss EV1
+        icon: mdi:alert
+        device_class: problem
+        state: >-
+          {% set started = state_attr('sensor.iog_ev_dispatches_ev1', 'started_smart') | bool(false) %}
+          {% set in_window = state_attr('sensor.iog_ev_dispatches_ev1', 'in_planned_or_started_window') | bool(false) %}
+          {% set grace = state_attr('sensor.iog_ev_dispatches_ev1', 'past_grace') | bool(false) %}
+          {# HC-48b: not a miss if charging is complete, or SoC (live, else cached persistent_soc) is at or above the lower of the known charge limit and Octopus target. Unknown/unavailable values are skipped, never treated as full. #}
+          {% set charging = states('sensor.ev1_charging') | string | lower | trim %}
+          {% set live = states('sensor.ev1_battery_level') %}
+          {% set cached = states('input_number.agile_ev_ev1_persistent_soc') %}
+          {% set soc_s = live if live | is_number else cached %}
+          {% set soc = soc_s | float(-1) if soc_s | is_number else -1 %}
+          {% set ns = namespace(caps=[]) %}
+          {% set limit_s = states('number.ev1_charge_limit_2') %}
+          {% set target_s = states('input_number.iog_ev_ev1_octopus_target_soc') %}
+          {% if limit_s | is_number %}{% set ns.caps = ns.caps + [limit_s | float] %}{% endif %}
+          {% if target_s | is_number %}{% set ns.caps = ns.caps + [target_s | float] %}{% endif %}
+          {% set full = charging == 'complete' or (soc >= 0 and ns.caps | length > 0 and soc >= (ns.caps | min)) %}
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and is_state('input_boolean.iog_octopus_managed_ev1', 'on')
+             and (started or (in_window and grace))
+             and not is_state('binary_sensor.iog_ev_ev1_drawing', 'on')
+             and not full }}
+      - default_entity_id: binary_sensor.iog_ev_dispatch_miss_ev2
+        unique_id: iog_ev_dispatch_miss_ev2
+        name: IOG EV Dispatch Miss EV2
+        icon: mdi:alert
+        device_class: problem
+        state: >-
+          {% set started = state_attr('sensor.iog_ev_dispatches_ev2', 'started_smart') | bool(false) %}
+          {% set in_window = state_attr('sensor.iog_ev_dispatches_ev2', 'in_planned_or_started_window') | bool(false) %}
+          {% set grace = state_attr('sensor.iog_ev_dispatches_ev2', 'past_grace') | bool(false) %}
+          {# HC-48b: not a miss if charging is complete, or SoC (live, else cached persistent_soc) is at or above the lower of the known charge limit and Octopus target. Unknown/unavailable values are skipped, never treated as full. #}
+          {% set charging = states('sensor.charging') | string | lower | trim %}
+          {% set live = states('sensor.battery_level') %}
+          {% set cached = states('input_number.agile_ev_ev2_persistent_soc') %}
+          {% set soc_s = live if live | is_number else cached %}
+          {% set soc = soc_s | float(-1) if soc_s | is_number else -1 %}
+          {% set ns = namespace(caps=[]) %}
+          {% set limit_s = states('number.charge_limit_2') %}
+          {% set target_s = states('input_number.iog_ev_ev2_octopus_target_soc') %}
+          {% if limit_s | is_number %}{% set ns.caps = ns.caps + [limit_s | float] %}{% endif %}
+          {% if target_s | is_number %}{% set ns.caps = ns.caps + [target_s | float] %}{% endif %}
+          {% set full = charging == 'complete' or (soc >= 0 and ns.caps | length > 0 and soc >= (ns.caps | min)) %}
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and is_state('input_boolean.iog_octopus_managed_ev2', 'on')
+             and (started or (in_window and grace))
+             and not is_state('binary_sensor.iog_ev_ev2_drawing', 'on')
+             and not full }}
+    sensor:
+      - default_entity_id: sensor.iog_ev_control_owner_ev1
+        unique_id: iog_ev_control_owner_ev1
+        name: IOG EV Control Owner EV1
+        icon: mdi:account-key
+        state: "{{ state_attr('binary_sensor.iog_ev_planner_may_command_ev1', 'control_owner') or 'planner' }}"
+      - default_entity_id: sensor.iog_ev_control_owner_ev2
+        unique_id: iog_ev_control_owner_ev2
+        name: IOG EV Control Owner EV2
+        icon: mdi:account-key
+        state: "{{ state_attr('binary_sensor.iog_ev_planner_may_command_ev2', 'control_owner') or 'planner' }}"
+      - default_entity_id: sensor.iog_rate_band
+        unique_id: iog_rate_band
+        name: IOG Rate Band
+        icon: mdi:label
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('binary_sensor.iog_in_night_window', 'on') %}
+            6.5
+          {% elif is_state('binary_sensor.iog_bonus_dispatch_confirmed_cheap', 'on') %}
+            6.5
+          {% else %}
+            38.952
+          {% endif %}
+        attributes:
+          band: >-
+            {% if is_state('binary_sensor.iog_in_night_window', 'on') %}
+              night
+            {% elif is_state('binary_sensor.iog_bonus_dispatch_confirmed_cheap', 'on') %}
+              bonus_confirmed
+            {% elif is_state('binary_sensor.iog_ev_smart_dispatch_started', 'off')
+                 and (state_attr('sensor.iog_ev_dispatches_ev1', 'in_planned_or_started_window') | bool(false)
+                      or state_attr('sensor.iog_ev_dispatches_ev2', 'in_planned_or_started_window') | bool(false)) %}
+              bonus_pending
+            {% else %}
+              day
+            {% endif %}
+          night_p: 6.5
+          day_p: 38.952
+          cheap_for_house: >-
+            {{ is_state('binary_sensor.iog_in_night_window', 'on')
+               or is_state('binary_sensor.iog_bonus_dispatch_confirmed_cheap', 'on') }}
+          timezone: Europe/London
+      - default_entity_id: sensor.iog_max_rate_timeline
+        unique_id: iog_max_rate_timeline
+        name: IOG Max Rate Timeline
+        icon: mdi:chart-timeline-variant
+        state: >-
+          {% set band = state_attr('sensor.iog_rate_band', 'band') or 'day' %}
+          {% if is_state('binary_sensor.iog_in_night_window', 'on') %}
+            Night 6.50p until 05:30
+          {% elif band == 'bonus_confirmed' %}
+            Bonus confirmed 6.50p
+          {% elif band == 'bonus_pending' %}
+            Day 38.95p (bonus pending, not confirmed)
+          {% else %}
+            Day 38.95p until 23:30
+          {% endif %}
+        attributes:
+          summary: >-
+            {% set ns = namespace(rows=[], night=0, day=0) %}
+            {% for i in range(48) %}
+              {% set slot = now().replace(second=0, microsecond=0) + timedelta(minutes=(30 - now().minute % 30) % 30 + i * 30) %}
+              {% if i == 0 %}
+                {% set slot = now().replace(minute=(0 if now().minute < 30 else 30), second=0, microsecond=0) %}
+              {% endif %}
+              {% set m = slot.hour * 60 + slot.minute %}
+              {% set night = m >= 1410 or m < 330 %}
+              {% if night %}
+                {% set ns.night = ns.night + 1 %}
+              {% else %}
+                {% set ns.day = ns.day + 1 %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.night }} night half-hours and {{ ns.day }} day half-hours in the next 24 h (fixed Max bands, bonus not pre-applied)
+          next_24h: >-
+            {% set ns = namespace(items=[]) %}
+            {% set start = now().replace(minute=(0 if now().minute < 30 else 30), second=0, microsecond=0) %}
+            {% for i in range(48) %}
+              {% set slot = start + timedelta(minutes=i * 30) %}
+              {% set m = slot.hour * 60 + slot.minute %}
+              {% set night = m >= 1410 or m < 330 %}
+              {% set ns.items = ns.items + [slot.strftime('%H:%M') ~ (' N' if night else ' D')] %}
+            {% endfor %}
+            {{ ns.items | join(', ') }}
+      - default_entity_id: sensor.iog_site_import_current_a
+        unique_id: iog_site_import_current_a
+        name: IOG Site Import Current
+        icon: mdi:current-ac
+        unit_of_measurement: A
+        state: >-
+          {% set watts = states('sensor.givtcp_your_inverter_serial_import_power') | float(0) %}
+          {{ (watts / 230) | round(1) }}
+        attributes:
+          volts: 230
+          fuse_a: 100
+          budget_a: "{{ states('input_number.iog_fuse_budget_a') | float(80) }}"
+          shed_a: "{{ states('input_number.iog_fuse_shed_a') | float(85) }}"
+          import_power_w: "{{ states('sensor.givtcp_your_inverter_serial_import_power') | float(0) }}"
+      - default_entity_id: sensor.iog_fuse_headroom_a
+        unique_id: iog_fuse_headroom_a
+        name: IOG Fuse Headroom
+        icon: mdi:fuse
+        unit_of_measurement: A
+        state: >-
+          {{ ((states('input_number.iog_fuse_budget_a') | float(80)) - (states('sensor.iog_site_import_current_a') | float(0))) | round(1) }}
+      - default_entity_id: sensor.iog_fuse_shed_action
+        unique_id: iog_fuse_shed_action
+        name: IOG Fuse Shed Action
+        icon: mdi:fuse-alert
+        state: >-
+          {% set current = states('sensor.iog_site_import_current_a') | float(0) %}
+          {% set shed = states('input_number.iog_fuse_shed_a') | float(85) %}
+          {% set battery = (states('sensor.givtcp_your_inverter_serial_grid_to_battery') | float(0)) > 50
+                            or is_state('select.givtcp_your_inverter_serial_force_charge', 'On') %}
+          {% set dhw = not is_state('water_heater.hot_water_tank_domestic_hot_water_tank', 'off') %}
+          {% set preheat = is_state('switch.space_heating_climate_control', 'on') %}
+          {% if current < shed %}
+            none
+          {% elif battery %}
+            battery
+          {% elif dhw %}
+            dhw
+          {% elif preheat %}
+            preheat
+          {% else %}
+            none
+          {% endif %}
+        attributes:
+          order: battery, then DHW, then pre-heat
+          live_shed_enabled: "{{ is_state('input_boolean.iog_fuse_shed_enabled', 'on') }}"
+          advisory: Live shed stays off until User enables it. This sensor is the recommendation only.
+      - default_entity_id: sensor.iog_ev_allowance_used_hours
+        unique_id: iog_ev_allowance_used_hours
+        name: IOG EV Allowance Used Hours
+        icon: mdi:timer-sand
+        unit_of_measurement: h
+        availability: >-
+          {% set feed = states.sensor.iog_ev_shared_allowance_metered_feed %}
+          {% set sample = feed.attributes if feed else {} %}
+          {% set observed = as_timestamp(sample.get('observed_at'), 0) %}
+          {% set t = now() %}
+          {% set noon = t.replace(hour=12, minute=0, second=0, microsecond=0) %}
+          {% set start = noon - timedelta(days=1) if t < noon else noon %}
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max')
+             and is_state('sensor.iog_ev_shared_allowance_metered_feed', 'ok')
+             and is_number(sample.get('used_seconds'))
+             and 0 <= as_timestamp(t) - observed <= 180
+             and as_timestamp(sample.get('period_start'), 0) == as_timestamp(start) }}
+        state: >-
+          {% set feed = states.sensor.iog_ev_shared_allowance_metered_feed %}
+          {% set sample = feed.attributes if feed else {} %}
+          {{ (sample.get('used_seconds') | float / 3600) | round(5)
+             if is_number(sample.get('used_seconds')) else none }}
+        attributes:
+          period: noon-to-noon Europe/London
+          shared: true
+          cap_hours: "{{ states('input_number.iog_allowance_hours') | float(6) }}"
+          remaining_h: >-
+            {% set feed = states.sensor.iog_ev_shared_allowance_metered_feed %}
+            {% set sample = feed.attributes if feed else {} %}
+            {% set cap = states('input_number.iog_allowance_hours') | float(6) %}
+            {{ [0, cap - sample.get('used_seconds') | float / 3600] | max | round(5)
+               if is_number(sample.get('used_seconds')) else none }}
+          assumption: Shared clock-time estimate from measured smart charging. Overlapping minutes count once.
+      - default_entity_id: sensor.iog_ev_device_map
+        unique_id: iog_ev_device_map
+        name: IOG EV Device Map
+        icon: mdi:vector-link
+        state: >-
+          {% set ev1 = states('input_text.iog_ev_ev1_octopus_device_id') | trim %}
+          {% set ev2 = states('input_text.iog_ev_ev2_octopus_device_id') | trim %}
+          {% set ns = namespace(live=0, names=[]) %}
+          {% for s in states.sensor | selectattr('entity_id', 'search', 'octopus_energy_.*intelligent_state$')
+             | rejectattr('state', 'in', ['unknown', 'unavailable', '', 'none', 'None']) %}
+            {% set ns.live = ns.live + 1 %}
+            {% set ns.names = ns.names + [s.entity_id] %}
+          {% endfor %}
+          {% for s in states.number | selectattr('entity_id', 'search', 'octopus_energy_.*intelligent_charge_target$')
+             | rejectattr('state', 'in', ['unknown', 'unavailable', '', 'none', 'None']) %}
+            {% set ns.names = ns.names + [s.entity_id] %}
+          {% endfor %}
+          {% if ns.live == 0 and not ev1 and not ev2 %}
+            awaiting Octopus devices
+          {% elif ev1 or ev2 %}
+            mapped
+          {% else %}
+            discovered unmapped
+          {% endif %}
+        attributes:
+          live_state_entities: >-
+            {% set ns = namespace(names=[]) %}
+            {% for s in states.sensor | selectattr('entity_id', 'search', 'octopus_energy_.*intelligent_state$') | rejectattr('state', 'in', ['unknown', 'unavailable', '', 'none', 'None']) %}
+              {% set ns.names = ns.names + [s.entity_id] %}
+            {% endfor %}
+            {% for s in states.number | selectattr('entity_id', 'search', 'octopus_energy_.*intelligent_charge_target$') | rejectattr('state', 'in', ['unknown', 'unavailable', '', 'none', 'None']) %}
+              {% set ns.names = ns.names + [s.entity_id] %}
+            {% endfor %}
+            {{ ns.names | unique | list }}
+          ev1_device_id: "{{ states('input_text.iog_ev_ev1_octopus_device_id') }}"
+          ev2_device_id: "{{ states('input_text.iog_ev_ev2_octopus_device_id') }}"
+          stale_ignored: "your_legacy_octopus_device_1, your_legacy_octopus_device_2, a_youraccount (unless they become available)"
+          note: After re-onboarding, new device ids may appear. Fill the per-car device id helpers before relying on the preference writer.
+      - default_entity_id: sensor.iog_ev_dispatches_ev1
+        unique_id: iog_ev_dispatches_ev1
+        name: IOG EV Dispatches EV1
+        icon: mdi:calendar-clock
+        state: >-
+          {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+          {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+          {% if not device or states(eid) in ['unknown', 'unavailable', '', 'none', 'None'] %}
+            awaiting device
+          {% elif is_state(eid, 'on') %}
+            dispatching
+          {% else %}
+            idle
+          {% endif %}
+        attributes:
+          car: ev1
+          device_id: "{{ states('input_text.iog_ev_ev1_octopus_device_id') }}"
+          dispatching_entity: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' }}
+          planned_dispatches: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {{ state_attr(eid, 'planned_dispatches') or [] }}
+          started_dispatches: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {{ state_attr(eid, 'started_dispatches') or [] }}
+          completed_dispatches: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {{ state_attr(eid, 'completed_dispatches') or [] }}
+          started_smart: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set started = state_attr(eid, 'started_dispatches') or [] %}
+            {% set ns = namespace(ok=false) %}
+            {% for d in started %}
+              {% set typ = (d.type | default(d.source | default('SMART')) | string | upper) %}
+              {% set ds = as_datetime(d.start) if d.start is string else d.start %}
+              {% set de = as_datetime(d.end) if d.end is string else d.end %}
+              {# maintainer 19 Nov: only a dispatch running now counts (started_dispatches keeps past rows). #}
+              {% if typ not in ['BOOST', 'BUMP', 'BUMP-CHARGE', 'BUMP_CHARGE', 'TEST'] and ds is not none and de is not none and ds <= now() < de %}
+                {% set ns.ok = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ok or is_state(eid, 'on') }}
+          in_planned_or_started_window: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set rows = (state_attr(eid, 'started_dispatches') or []) + (state_attr(eid, 'planned_dispatches') or []) %}
+            {% set ns = namespace(ok=false, start=none) %}
+            {% for d in rows %}
+              {% set start = as_datetime(d.start) if d.start is string else d.start %}
+              {% set end = as_datetime(d.end) if d.end is string else d.end %}
+              {% if start is not none and end is not none and start <= now() < end %}
+                {% set ns.ok = true %}
+                {% set ns.start = start %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ok }}
+          past_grace: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set rows = (state_attr(eid, 'started_dispatches') or []) + (state_attr(eid, 'planned_dispatches') or []) %}
+            {% set ns = namespace(past=false) %}
+            {% for d in rows %}
+              {% set start = as_datetime(d.start) if d.start is string else d.start %}
+              {% set end = as_datetime(d.end) if d.end is string else d.end %}
+              {% if start is not none and end is not none and start <= now() < end and (now() - start).total_seconds() >= 900 %}
+                {% set ns.past = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.past }}
+          cap_hours_used: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'sensor.octopus_energy_' ~ device ~ '_intelligent_charge_cap_hours' if device else '' %}
+            {{ states(eid) if eid and states(eid) not in ['unknown', 'unavailable', '', 'none', 'None'] else none }}
+          completed_smart_hours_today: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set rows = state_attr(eid, 'completed_dispatches') or [] %}
+            {% set noon = now().replace(hour=12, minute=0, second=0, microsecond=0) %}
+            {% set period_start = noon - timedelta(days=1) if now() < noon else noon %}
+            {% set period_end = period_start + timedelta(days=1) %}
+            {% set ns = namespace(hours=0.0) %}
+            {% for d in rows %}
+              {% set typ = (d.type | default(d.source | default('smart-charge')) | string | lower) %}
+              {% if typ in ['boost', 'bump', 'bump-charge', 'test'] %}
+                {% set _ = true %}
+              {% else %}
+                {% set start = as_datetime(d.start) if d.start is string else d.start %}
+                {% set end = as_datetime(d.end) if d.end is string else d.end %}
+                {% if start is not none and end is not none %}
+                  {% set lo = [start, period_start] | max %}
+                  {% set hi = [end, period_end] | min %}
+                  {% if hi > lo %}
+                    {% set ns.hours = ns.hours + (hi - lo).total_seconds() / 3600 %}
+                  {% endif %}
+                {% endif %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.hours | round(3) }}
+          charge_target_entity: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'number.octopus_energy_' ~ device ~ '_intelligent_charge_target' if device else '' }}
+          target_time_entity: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'time.octopus_energy_' ~ device ~ '_intelligent_target_time' if device else '' }}
+          target_time_select_entity: >-
+            {% set device = states('input_text.iog_ev_ev1_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'select.octopus_energy_' ~ device ~ '_intelligent_target_time' if device else '' }}
+      - default_entity_id: sensor.iog_ev_dispatches_ev2
+        unique_id: iog_ev_dispatches_ev2
+        name: IOG EV Dispatches EV2
+        icon: mdi:calendar-clock
+        state: >-
+          {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+          {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+          {% if not device or states(eid) in ['unknown', 'unavailable', '', 'none', 'None'] %}
+            awaiting device
+          {% elif is_state(eid, 'on') %}
+            dispatching
+          {% else %}
+            idle
+          {% endif %}
+        attributes:
+          car: ev2
+          device_id: "{{ states('input_text.iog_ev_ev2_octopus_device_id') }}"
+          dispatching_entity: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' }}
+          planned_dispatches: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {{ state_attr(eid, 'planned_dispatches') or [] }}
+          started_dispatches: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {{ state_attr(eid, 'started_dispatches') or [] }}
+          completed_dispatches: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {{ state_attr(eid, 'completed_dispatches') or [] }}
+          started_smart: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set started = state_attr(eid, 'started_dispatches') or [] %}
+            {% set ns = namespace(ok=false) %}
+            {% for d in started %}
+              {% set typ = (d.type | default(d.source | default('SMART')) | string | upper) %}
+              {% set ds = as_datetime(d.start) if d.start is string else d.start %}
+              {% set de = as_datetime(d.end) if d.end is string else d.end %}
+              {# maintainer 19 Nov: only a dispatch running now counts (started_dispatches keeps past rows). #}
+              {% if typ not in ['BOOST', 'BUMP', 'BUMP-CHARGE', 'BUMP_CHARGE', 'TEST'] and ds is not none and de is not none and ds <= now() < de %}
+                {% set ns.ok = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ok or is_state(eid, 'on') }}
+          in_planned_or_started_window: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set rows = (state_attr(eid, 'started_dispatches') or []) + (state_attr(eid, 'planned_dispatches') or []) %}
+            {% set ns = namespace(ok=false) %}
+            {% for d in rows %}
+              {% set start = as_datetime(d.start) if d.start is string else d.start %}
+              {% set end = as_datetime(d.end) if d.end is string else d.end %}
+              {% if start is not none and end is not none and start <= now() < end %}
+                {% set ns.ok = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.ok }}
+          past_grace: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set rows = (state_attr(eid, 'started_dispatches') or []) + (state_attr(eid, 'planned_dispatches') or []) %}
+            {% set ns = namespace(past=false) %}
+            {% for d in rows %}
+              {% set start = as_datetime(d.start) if d.start is string else d.start %}
+              {% set end = as_datetime(d.end) if d.end is string else d.end %}
+              {% if start is not none and end is not none and start <= now() < end and (now() - start).total_seconds() >= 900 %}
+                {% set ns.past = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.past }}
+          cap_hours_used: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'sensor.octopus_energy_' ~ device ~ '_intelligent_charge_cap_hours' if device else '' %}
+            {{ states(eid) if eid and states(eid) not in ['unknown', 'unavailable', '', 'none', 'None'] else none }}
+          completed_smart_hours_today: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {% set eid = 'binary_sensor.octopus_energy_' ~ device ~ '_intelligent_dispatching' if device else '' %}
+            {% set rows = state_attr(eid, 'completed_dispatches') or [] %}
+            {% set noon = now().replace(hour=12, minute=0, second=0, microsecond=0) %}
+            {% set period_start = noon - timedelta(days=1) if now() < noon else noon %}
+            {% set period_end = period_start + timedelta(days=1) %}
+            {% set ns = namespace(hours=0.0) %}
+            {% for d in rows %}
+              {% set typ = (d.type | default(d.source | default('smart-charge')) | string | lower) %}
+              {% if typ in ['boost', 'bump', 'bump-charge', 'test'] %}
+                {% set _ = true %}
+              {% else %}
+                {% set start = as_datetime(d.start) if d.start is string else d.start %}
+                {% set end = as_datetime(d.end) if d.end is string else d.end %}
+                {% if start is not none and end is not none %}
+                  {% set lo = [start, period_start] | max %}
+                  {% set hi = [end, period_end] | min %}
+                  {% if hi > lo %}
+                    {% set ns.hours = ns.hours + (hi - lo).total_seconds() / 3600 %}
+                  {% endif %}
+                {% endif %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.hours | round(3) }}
+          charge_target_entity: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'number.octopus_energy_' ~ device ~ '_intelligent_charge_target' if device else '' }}
+          target_time_entity: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'time.octopus_energy_' ~ device ~ '_intelligent_target_time' if device else '' }}
+          target_time_select_entity: >-
+            {% set device = states('input_text.iog_ev_ev2_octopus_device_id') | trim | lower | replace('-', '_') %}
+            {{ 'select.octopus_energy_' ~ device ~ '_intelligent_target_time' if device else '' }}
+
+script:
+  iog_ev_write_octopus_preferences:
+    alias: IOG EV Write Octopus Preferences
+    description: Set Octopus target SoC and ready-by for one car. Only on change, rate-limited, validated. Never commands the Tesla.
+    mode: queued
+    fields:
+      car:
+        description: ev1 or ev2
+        required: true
+    sequence:
+      - variables:
+          car_id: "{{ car | default('') | lower }}"
+          is_ev1: "{{ car_id == 'ev1' }}"
+          managed_entity: "{{ 'input_boolean.iog_octopus_managed_ev1' if is_ev1 | bool else 'input_boolean.iog_octopus_managed_ev2' }}"
+          target_helper: "{{ 'input_number.iog_ev_ev1_octopus_target_soc' if is_ev1 | bool else 'input_number.iog_ev_ev2_octopus_target_soc' }}"
+          ready_helper: "{{ 'input_datetime.iog_ev_ev1_octopus_ready_by' if is_ev1 | bool else 'input_datetime.iog_ev_ev2_octopus_ready_by' }}"
+          last_write_entity: "{{ 'input_datetime.iog_ev_ev1_pref_last_write' if is_ev1 | bool else 'input_datetime.iog_ev_ev2_pref_last_write' }}"
+          signature_entity: "{{ 'input_text.iog_ev_ev1_pref_last_signature' if is_ev1 | bool else 'input_text.iog_ev_ev2_pref_last_signature' }}"
+          dispatch_sensor: "{{ 'sensor.iog_ev_dispatches_ev1' if is_ev1 | bool else 'sensor.iog_ev_dispatches_ev2' }}"
+          target_entity: "{{ state_attr(dispatch_sensor, 'charge_target_entity') or '' }}"
+          time_entity: "{{ state_attr(dispatch_sensor, 'target_time_entity') or '' }}"
+          select_entity: "{{ state_attr(dispatch_sensor, 'target_time_select_entity') or '' }}"
+          desired_soc: "{{ states(target_helper) | float(0) | round(0) }}"
+          desired_ready: "{{ states(ready_helper)[11:16] if states(ready_helper) | length >= 16 else states(ready_helper)[0:5] }}"
+          signature: "{{ car_id }}_{{ desired_soc | int }}_{{ desired_ready }}"
+          last_ts: "{{ as_timestamp(states(last_write_entity), 0) | float(0) }}"
+          entity_ok: "{{ target_entity != '' and states(target_entity) not in ['unknown', 'unavailable', '', 'none', 'None'] }}"
+          ready_ok: "{{ (time_entity != '' and states(time_entity) not in ['unknown', 'unavailable', '', 'none', 'None']) or (select_entity != '' and states(select_entity) not in ['unknown', 'unavailable', '', 'none', 'None']) }}"
+      - condition: template
+        value_template: "{{ car_id in ['ev1', 'ev2'] }}"
+      - condition: state
+        entity_id: input_select.energy_import_tariff
+        state: "Intelligent Go Max"
+      - condition: state
+        entity_id: input_boolean.iog_ev_preference_write_enabled
+        state: "on"
+      - condition: template
+        value_template: "{{ is_state(managed_entity, 'on') }}"
+      - condition: template
+        value_template: "{{ (desired_soc | int) >= 50 and (desired_soc | int) <= 100 }}"
+      - condition: template
+        value_template: >-
+          {% set parts = (desired_ready | default('07:00')).split(':') %}
+          {{ parts | length >= 2 and (parts[1] | int) % 30 == 0 }}
+      - condition: template
+        value_template: "{{ entity_ok | bool and ready_ok | bool }}"
+      - condition: template
+        value_template: "{{ states(signature_entity) != signature or (as_timestamp(now()) - (last_ts | float(0))) >= 900 }}"
+      - condition: template
+        value_template: >-
+          {{ (states(target_entity) | float(-1) | round(0) != (desired_soc | int))
+             or ((time_entity != '' and states(time_entity)[0:5] != desired_ready)
+                 and (select_entity == '' or states(select_entity)[0:5] != desired_ready)) }}
+      - action: number.set_value
+        continue_on_error: true
+        target:
+          entity_id: "{{ target_entity }}"
+        data:
+          value: "{{ desired_soc | int }}"
+      - if:
+          - condition: template
+            value_template: "{{ time_entity != '' and states(time_entity) not in ['unknown', 'unavailable', '', 'none', 'None'] }}"
+        then:
+          - action: time.set_value
+            continue_on_error: true
+            target:
+              entity_id: "{{ time_entity }}"
+            data:
+              time: "{{ desired_ready }}:00"
+        else:
+          - action: select.select_option
+            continue_on_error: true
+            target:
+              entity_id: "{{ select_entity }}"
+            data:
+              option: "{{ desired_ready }}"
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ signature_entity }}"
+        data:
+          value: "{{ signature }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: "{{ last_write_entity }}"
+        data:
+          datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+      - action: logbook.log
+        data:
+          name: IOG EV Preferences
+          entity_id: "{{ dispatch_sensor }}"
+          message: "Wrote Octopus preferences for {{ car_id }}: target {{ desired_soc | int }}%, ready by {{ desired_ready }}."
+
+  iog_ev_alert_dispatch_miss:
+    alias: IOG EV Alert Dispatch Miss
+    description: Notify only. Never starts, stops or takes over an enrolled car.
+    mode: queued
+    fields:
+      car:
+        description: ev1 or ev2
+        required: true
+    sequence:
+      - variables:
+          car_id: "{{ car | default('') | lower }}"
+          miss_entity: "{{ 'binary_sensor.iog_ev_dispatch_miss_ev1' if car_id == 'ev1' else 'binary_sensor.iog_ev_dispatch_miss_ev2' }}"
+          car_name: "{{ 'EV1' if car_id == 'ev1' else 'EV2' }}"
+      - condition: template
+        value_template: "{{ is_state(miss_entity, 'on') }}"
+      - action: persistent_notification.create
+        data:
+          notification_id: "iog_ev_dispatch_miss_{{ car_id }}"
+          title: "{{ car_name }} is not charging in an Octopus slot"
+          message: >-
+            Octopus planned a smart charging slot for {{ car_name }} that has started
+            (or passed the 15-minute grace), but the car is not drawing power.
+            This is an alert only — Home Assistant will not take over the car.
+            Check the plug, the Octopus app, and the Wall Connector.
+      - action: notify.mobile_app_your_phone
+        continue_on_error: true
+        data:
+          title: "{{ car_name }} missed an Octopus slot"
+          message: "Alert only. HA will not take over. Check the plug and the Octopus app."
+          data:
+            tag: "iog-ev-dispatch-miss-{{ car_id }}"
+      - action: logbook.log
+        data:
+          name: IOG EV Dispatch
+          entity_id: "{{ miss_entity }}"
+          message: "Dispatch miss alert for {{ car_name }} (no takeover)."
+
+automation:
+  - id: iog_ev_preference_sync
+    alias: IOG EV - Write Octopus Target And Ready By
+    description: Push HA target/ready-by helpers to BottlecapDave entities when they change. Guards are in the script.
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id:
+          - input_number.iog_ev_ev1_octopus_target_soc
+          - input_number.iog_ev_ev2_octopus_target_soc
+          - input_datetime.iog_ev_ev1_octopus_ready_by
+          - input_datetime.iog_ev_ev2_octopus_ready_by
+          - input_boolean.iog_octopus_managed_ev1
+          - input_boolean.iog_octopus_managed_ev2
+          - input_text.iog_ev_ev1_octopus_device_id
+          - input_text.iog_ev_ev2_octopus_device_id
+        not_from:
+          - unknown
+          - unavailable
+        not_to:
+          - unknown
+          - unavailable
+      - platform: state
+        entity_id: input_select.energy_import_tariff
+        to: "Intelligent Go Max"
+    condition:
+      - condition: state
+        entity_id: input_select.energy_import_tariff
+        state: "Intelligent Go Max"
+    action:
+      - action: script.iog_ev_write_octopus_preferences
+        continue_on_error: true
+        data:
+          car: ev1
+      - action: script.iog_ev_write_octopus_preferences
+        continue_on_error: true
+        data:
+          car: ev2
+
+  - id: iog_ev_dispatch_miss_alert
+    alias: IOG EV - Dispatch Miss Alert Only
+    description: Alert if an enrolled car is not drawing during a planned or started SMART dispatch. No takeover.
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id:
+          - binary_sensor.iog_ev_dispatch_miss_ev1
+          - binary_sensor.iog_ev_dispatch_miss_ev2
+        to: "on"
+    action:
+      - action: script.iog_ev_alert_dispatch_miss
+        data:
+          car: "{{ 'ev1' if trigger.entity_id.endswith('_ev1') else 'ev2' }}"
+
+  - id: iog_ev_managed_flag_audit
+    alias: IOG EV - Managed Flag Audit
+    description: Log when a per-car Octopus-managed flag changes. Does not command the car or flip the global Tesla lockout.
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id:
+          - input_boolean.iog_octopus_managed_ev1
+          - input_boolean.iog_octopus_managed_ev2
+        not_from:
+          - unknown
+          - unavailable
+        not_to:
+          - unknown
+          - unavailable
+    action:
+      - action: logbook.log
+        data:
+          name: IOG EV Handover
+          entity_id: "{{ trigger.entity_id }}"
+          message: >-
+            {{ trigger.to_state.name }} is now {{ trigger.to_state.state }}.
+            Planner may command this car:
+            {{ 'yes' if not (is_state('input_select.energy_import_tariff', 'Intelligent Go Max') and trigger.to_state.state == 'on') else 'no, Octopus owns it' }}.
+      - if:
+          - condition: template
+            value_template: "{{ trigger.to_state.state == 'on' and not is_state('input_select.energy_import_tariff', 'Intelligent Go Max') }}"
+        then:
+          - action: persistent_notification.create
+            data:
+              notification_id: iog_ev_managed_flag_tariff_mismatch
+              title: Octopus-managed flag set while import tariff is not Go Max
+              message: >-
+                The planner will keep commanding the car until input_select.energy_import_tariff
+                is Intelligent Go Max. Flip the tariff switch only when the tariff-switch package
+                has been verified.
+
+  - id: iog_ev_dispatch_miss_clear
+    alias: IOG EV - Clear Dispatch Miss Notification
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id:
+          - binary_sensor.iog_ev_dispatch_miss_ev1
+          - binary_sensor.iog_ev_dispatch_miss_ev2
+        to: "off"
+    action:
+      - action: persistent_notification.dismiss
+        data:
+          notification_id: "iog_ev_dispatch_miss_{{ 'ev1' if trigger.entity_id.endswith('_ev1') else 'ev2' }}"

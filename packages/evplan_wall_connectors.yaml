@@ -1,0 +1,122 @@
+# Fleet-only Tesla Wall Connector compatibility sensors.
+# These keep Agile templates on Tesla Fleet wall connector entities.
+template:
+  - sensor:
+      - name: Agile Fleet Wall Connector Total Power
+        unique_id: agile_fleet_wall_connector_total_power
+        unit_of_measurement: kW
+        device_class: power
+        state_class: measurement
+        state: >-
+          {% set p1 = states('sensor.wall_connector_power') | float(0) %}
+          {% set p2 = states('sensor.wall_connector_power_2') | float(0) %}
+          {{ (p1 + p2) | round(3) }}
+        attributes:
+          connector_1_power_kw: "{{ states('sensor.wall_connector_power') }}"
+          connector_2_power_kw: "{{ states('sensor.wall_connector_power_2') }}"
+          source: tesla_fleet
+      - name: Agile Fleet Wall Connector Status
+        unique_id: agile_fleet_wall_connector_status
+        icon: mdi:ev-station
+        state: >-
+          {% set bad = ['unknown', 'unavailable', 'none', 'None', ''] %}
+          {% set power = states('sensor.agile_fleet_wall_connector_total_power') | float(0) %}
+          {% set v1 = states('sensor.wall_connector_vehicle') %}
+          {% set v2 = states('sensor.wall_connector_vehicle_2') %}
+          {% if power > 0.2 %}
+            charging
+          {% elif v1 not in bad or v2 not in bad %}
+            connected
+          {% else %}
+            idle
+          {% endif %}
+        attributes:
+          connector_1_vehicle: "{{ states('sensor.wall_connector_vehicle') }}"
+          connector_2_vehicle: "{{ states('sensor.wall_connector_vehicle_2') }}"
+          source: tesla_fleet
+      # HC-48 (5 Dec 2026): which Wall Connector each car is on, from the VIN each connector reports, so every per-car
+      # reading follows the car whichever connector it is plugged into. A VIN blip (unknown / unavailable for ~1 min) keeps the
+      # last known connector; if the held connector now shows the OTHER car's VIN, this car is on the other connector.
+      # Defaults after a restart (no VIN yet): EV1 = 1, EV2 = 2 (the old fixed wiring).
+      - name: EV Plan EV1 Wall Connector
+        unique_id: evplan_ev1_wc_connector
+        default_entity_id: sensor.evplan_ev1_wc_connector
+        icon: mdi:ev-plug-type2
+        state: >-
+          {% set B = 'YOUR_EV1_VIN' %}{% set V = 'YOUR_EV2_VIN' %}
+          {% set w1 = states('sensor.wall_connector_vehicle') | string | trim | upper %}
+          {% set w2 = states('sensor.wall_connector_vehicle_2') | string | trim | upper %}
+          {% set prev = (this.state | string) if (this is defined and this.state is defined and (this.state | string) in ['1', '2']) else '1' %}
+          {% if w2 == B %}2{% elif w1 == B %}1{% elif prev == '2' and w2 == V %}1{% elif prev == '1' and w1 == V %}2{% else %}{{ prev }}{% endif %}
+        attributes:
+          vin: "YOUR_EV1_VIN"
+          connector_1_vehicle: "{{ states('sensor.wall_connector_vehicle') }}"
+          connector_2_vehicle: "{{ states('sensor.wall_connector_vehicle_2') }}"
+      - name: EV Plan EV2 Wall Connector
+        unique_id: evplan_ev2_wc_connector
+        default_entity_id: sensor.evplan_ev2_wc_connector
+        icon: mdi:ev-plug-type2
+        state: >-
+          {% set B = 'YOUR_EV1_VIN' %}{% set V = 'YOUR_EV2_VIN' %}
+          {% set w1 = states('sensor.wall_connector_vehicle') | string | trim | upper %}
+          {% set w2 = states('sensor.wall_connector_vehicle_2') | string | trim | upper %}
+          {% set prev = (this.state | string) if (this is defined and this.state is defined and (this.state | string) in ['1', '2']) else '2' %}
+          {% if w1 == V %}1{% elif w2 == V %}2{% elif prev == '1' and w1 == B %}2{% elif prev == '2' and w2 == B %}1{% else %}{{ prev }}{% endif %}
+        attributes:
+          vin: "YOUR_EV2_VIN"
+          connector_1_vehicle: "{{ states('sensor.wall_connector_vehicle') }}"
+          connector_2_vehicle: "{{ states('sensor.wall_connector_vehicle_2') }}"
+      - name: EV Plan EV1 Wall Connector Power
+        unique_id: evplan_ev1_wc_power
+        default_entity_id: sensor.evplan_ev1_wc_power
+        unit_of_measurement: kW
+        device_class: power
+        state_class: measurement
+        state: >-
+          {% set own = states('sensor.evplan_ev1_wc_connector') %}
+          {{ (states('sensor.wall_connector_power_2') if own == '2' else states('sensor.wall_connector_power')) | float(0) | round(3) }}
+        attributes:
+          connector: "{{ states('sensor.evplan_ev1_wc_connector') }}"
+          other_kw: >-
+            {{ (states('sensor.wall_connector_power') if states('sensor.evplan_ev1_wc_connector') == '2' else states('sensor.wall_connector_power_2')) | float(0) | round(3) }}
+      - name: EV Plan EV2 Wall Connector Power
+        unique_id: evplan_ev2_wc_power
+        default_entity_id: sensor.evplan_ev2_wc_power
+        unit_of_measurement: kW
+        device_class: power
+        state_class: measurement
+        state: >-
+          {% set own = states('sensor.evplan_ev2_wc_connector') %}
+          {{ (states('sensor.wall_connector_power_2') if own == '2' else states('sensor.wall_connector_power')) | float(0) | round(3) }}
+        attributes:
+          connector: "{{ states('sensor.evplan_ev2_wc_connector') }}"
+          other_kw: >-
+            {{ (states('sensor.wall_connector_power') if states('sensor.evplan_ev2_wc_connector') == '2' else states('sensor.wall_connector_power_2')) | float(0) | round(3) }}
+      - name: Agile Fleet Wall Connector Session Energy
+        unique_id: agile_fleet_wall_connector_session_energy
+        unit_of_measurement: kWh
+        device_class: energy
+        state_class: total
+        state: "0"
+        attributes:
+          source: tesla_fleet_no_session_energy_entity
+          note: Fleet Wall Connector entities currently expose power/vehicle state here, not session energy.
+  - binary_sensor:
+      - name: Agile Fleet Wall Connector Vehicle Connected
+        unique_id: agile_fleet_wall_connector_vehicle_connected
+        device_class: connectivity
+        state: >-
+          {% set bad = ['unknown', 'unavailable', 'none', 'None', ''] %}
+          {{ states('sensor.wall_connector_vehicle') not in bad or states('sensor.wall_connector_vehicle_2') not in bad }}
+        attributes:
+          connector_1_vehicle: "{{ states('sensor.wall_connector_vehicle') }}"
+          connector_2_vehicle: "{{ states('sensor.wall_connector_vehicle_2') }}"
+          source: tesla_fleet
+      - name: Agile Fleet Wall Connector Active
+        unique_id: agile_fleet_wall_connector_active
+        device_class: power
+        state: >-
+          {{ states('sensor.agile_fleet_wall_connector_total_power') | float(0) > 0.2 }}
+        attributes:
+          total_power_kw: "{{ states('sensor.agile_fleet_wall_connector_total_power') }}"
+          source: tesla_fleet

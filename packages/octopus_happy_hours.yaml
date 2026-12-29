@@ -1,0 +1,419 @@
+{
+  "input_boolean": {
+    "agile_happy_hours_auto_booking": {
+      "name": "Happy Hours automatic booking",
+      "icon": "mdi:calendar-check"
+    },
+    "agile_happy_hours_dishwasher_ready": {
+      "name": "Dishwasher ready to shift",
+      "icon": "mdi:check-circle-outline"
+    },
+    "agile_happy_hours_washing_machine_ready": {
+      "name": "Washing machine ready to shift",
+      "icon": "mdi:check-circle-outline"
+    },
+    "agile_happy_hours_tumble_dryer_ready": {
+      "name": "Tumble dryer ready to shift",
+      "icon": "mdi:check-circle-outline"
+    }
+  },
+  "input_number": {
+    "agile_happy_hours_site_import_limit_kw": {
+      "name": "Happy Hours site import limit",
+      "min": 1,
+      "max": 23,
+      "step": 0.1,
+      "initial": 13.8,
+      "unit_of_measurement": "kW",
+      "mode": "box"
+    },
+    "agile_happy_hours_minimum_saving_gbp": {
+      "name": "Happy Hours minimum net saving",
+      "min": 0,
+      "max": 10,
+      "step": 0.05,
+      "initial": 0.1,
+      "unit_of_measurement": "GBP",
+      "mode": "box"
+    },
+    "agile_happy_hours_bank_value_gbp": {
+      "name": "Happy Hours value of keeping an hour",
+      "min": 0,
+      "max": 5,
+      "step": 0.05,
+      "initial": 0.25,
+      "unit_of_measurement": "GBP",
+      "mode": "box"
+    },
+    "agile_happy_hours_dishwasher_kwh": {
+      "name": "Dishwasher cycle energy",
+      "min": 0.1,
+      "max": 8,
+      "step": 0.1,
+      "initial": 1.2,
+      "unit_of_measurement": "kWh",
+      "mode": "box"
+    },
+    "agile_happy_hours_dishwasher_minutes": {
+      "name": "Dishwasher cycle duration",
+      "min": 30,
+      "max": 360,
+      "step": 15,
+      "initial": 150,
+      "unit_of_measurement": "min",
+      "mode": "box"
+    },
+    "agile_happy_hours_washing_machine_kwh": {
+      "name": "Washing machine cycle energy",
+      "min": 0.1,
+      "max": 8,
+      "step": 0.1,
+      "initial": 0.8,
+      "unit_of_measurement": "kWh",
+      "mode": "box"
+    },
+    "agile_happy_hours_washing_machine_minutes": {
+      "name": "Washing machine cycle duration",
+      "min": 30,
+      "max": 360,
+      "step": 15,
+      "initial": 120,
+      "unit_of_measurement": "min",
+      "mode": "box"
+    },
+    "agile_happy_hours_tumble_dryer_kwh": {
+      "name": "Tumble dryer cycle energy",
+      "min": 0.1,
+      "max": 8,
+      "step": 0.1,
+      "initial": 1.5,
+      "unit_of_measurement": "kWh",
+      "mode": "box"
+    },
+    "agile_happy_hours_tumble_dryer_minutes": {
+      "name": "Tumble dryer cycle duration",
+      "min": 30,
+      "max": 360,
+      "step": 15,
+      "initial": 120,
+      "unit_of_measurement": "min",
+      "mode": "box"
+    }
+  },
+  "input_datetime": {
+    "agile_happy_hours_expiry": {
+      "name": "Happy Hours campaign expiry",
+      "has_date": true,
+      "has_time": true,
+      "initial": "2026-11-01 23:59:00"
+    },
+    "agile_happy_hours_dishwasher_earliest": {
+      "name": "Dishwasher earliest start",
+      "has_date": true,
+      "has_time": true
+    },
+    "agile_happy_hours_dishwasher_deadline": {
+      "name": "Dishwasher finish by",
+      "has_date": true,
+      "has_time": true
+    },
+    "agile_happy_hours_washing_machine_earliest": {
+      "name": "Washing machine earliest start",
+      "has_date": true,
+      "has_time": true
+    },
+    "agile_happy_hours_washing_machine_deadline": {
+      "name": "Washing machine finish by",
+      "has_date": true,
+      "has_time": true
+    },
+    "agile_happy_hours_tumble_dryer_earliest": {
+      "name": "Tumble dryer earliest start",
+      "has_date": true,
+      "has_time": true
+    },
+    "agile_happy_hours_tumble_dryer_deadline": {
+      "name": "Tumble dryer finish by",
+      "has_date": true,
+      "has_time": true
+    }
+  },
+  "input_text": {
+    "agile_happy_hours_last_attempt": {
+      "name": "Happy Hours last booking attempt",
+      "max": 255
+    },
+    "agile_happy_hours_reschedule_attempt": {
+      "name": "Happy Hours reschedule attempt lock",
+      "max": 255
+    },
+    "agile_happy_hours_reschedule_status": {
+      "name": "Happy Hours reschedule status",
+      "max": 255
+    }
+  },
+  "shell_command": {
+    "agile_happy_hours_execute_reschedule": "AGILE_HA_URL=http://homeassistant:8123 python3 /config/scripts/agile_happy_hours.py execute-reschedule"
+  },
+  "command_line": [
+    {
+      "sensor": {
+        "name": "Agile Happy Hours Selector",
+        "unique_id": "agile_happy_hours_selector",
+        "command": "AGILE_HA_URL=http://homeassistant:8123 python3 /config/scripts/agile_happy_hours.py",
+        "command_timeout": 120,
+        "scan_interval": 900,
+        "value_template": "{{ value_json.state }}",
+        "json_attributes": [
+          "generated_at",
+          "catalogue_fetched_at",
+          "evaluated_at",
+          "booking_ready",
+          "balance",
+          "recommended_events",
+          "confirmed_events",
+          "confirmed_happy_hours",
+          "expected_saving_gbp",
+          "confirmed_saving_gbp",
+          "confirmed_free_import_kwh",
+          "confirmed_loads",
+          "baseline_cost_gbp",
+          "reason",
+          "candidates",
+          "reschedule_candidates",
+          "reschedule_plan",
+          "reschedule_supported",
+          "reschedule_block_reason",
+          "horizon_end",
+          "coverage_diagnostics",
+          "full_horizon_required_until",
+          "bank_value_per_hour_gbp",
+          "load_assumptions",
+          "appliance_base_removed_kwh",
+          "search_method",
+          "limitations",
+          "global_optimum_claimed",
+          "mode",
+          "suggested_jobs",
+          "shifted_load_slots",
+          "shifted_load_basis"
+        ]
+      }
+    }
+  ],
+  "automation": [
+    {
+      "id": "agile_happy_hours_recalculate",
+      "alias": "Agile Happy Hours - Recalculate",
+      "mode": "queued",
+      "max": 2,
+      "max_exceeded": "silent",
+      "trigger": [
+        {
+          "platform": "state",
+          "entity_id": [
+            "input_boolean.agile_happy_hours_auto_booking",
+            "input_boolean.agile_happy_hours_dishwasher_ready",
+            "input_boolean.agile_happy_hours_washing_machine_ready",
+            "input_boolean.agile_happy_hours_tumble_dryer_ready",
+            "input_number.agile_happy_hours_site_import_limit_kw",
+            "input_number.agile_happy_hours_minimum_saving_gbp",
+            "input_number.agile_happy_hours_bank_value_gbp",
+            "input_number.agile_happy_hours_dishwasher_kwh",
+            "input_number.agile_happy_hours_dishwasher_minutes",
+            "input_number.agile_happy_hours_washing_machine_kwh",
+            "input_number.agile_happy_hours_washing_machine_minutes",
+            "input_number.agile_happy_hours_tumble_dryer_kwh",
+            "input_number.agile_happy_hours_tumble_dryer_minutes",
+            "input_datetime.agile_happy_hours_expiry",
+            "input_datetime.agile_happy_hours_dishwasher_earliest",
+            "input_datetime.agile_happy_hours_dishwasher_deadline",
+            "input_datetime.agile_happy_hours_washing_machine_earliest",
+            "input_datetime.agile_happy_hours_washing_machine_deadline",
+            "input_datetime.agile_happy_hours_tumble_dryer_earliest",
+            "input_datetime.agile_happy_hours_tumble_dryer_deadline"
+          ]
+        },
+        {
+          "platform": "state",
+          "entity_id": "sensor.agile_import_rates_projected_feed",
+          "attribute": "official_visible_rate_end_timestamp"
+        },
+        {
+          "platform": "state",
+          "entity_id": "input_text.agile_generation_publication_ack"
+        },
+        {
+          "platform": "state",
+          "entity_id": "input_boolean.agile_generation_coordinator_active",
+          "to": "off"
+        },
+        {
+          "platform": "state",
+          "entity_id": "sensor.agile_generation_coordinator_runner",
+          "to": "committed"
+        }
+      ],
+      "action": [
+        {
+          "delay": "00:00:05"
+        },
+        {
+          "action": "homeassistant.update_entity",
+          "target": {
+            "entity_id": "sensor.agile_happy_hours_selector"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agile_happy_hours_book_best",
+      "alias": "Agile Happy Hours - Book Best Hours",
+      "mode": "queued",
+      "max": 3,
+      "trigger": [
+        {
+          "platform": "state",
+          "entity_id": [
+            "sensor.agile_happy_hours_selector",
+            "input_boolean.agile_happy_hours_auto_booking",
+            "input_boolean.agile_startup_plan_hold",
+            "input_boolean.agile_control_paused",
+            "input_boolean.agile_energy_live_mode"
+          ]
+        }
+      ],
+      "action": [
+        {
+          "condition": "template",
+          "value_template": "{{ is_state('input_boolean.agile_energy_live_mode','on') and is_state('input_boolean.agile_control_paused','off') and is_state('input_boolean.agile_startup_plan_hold','off') and is_state('input_boolean.agile_happy_hours_auto_booking','on') }}"
+        },
+        {
+          "condition": "template",
+          "value_template": "{% set d=state_attr('sensor.agile_happy_hours_selector','coverage_diagnostics') or {} %}{% set b=d.get('booking_binding',{}) if d is mapping else {} %}{% set age=as_timestamp(now())-as_timestamp(state_attr('sensor.agile_happy_hours_selector','catalogue_fetched_at'),0) %}{{ b is mapping and b.get('generation') and b.get('manifest_sha256') and b.get('booking_inputs_sha256') and b.get('dispatch_signature') and states('input_text.agile_generation_publication_ack') == (b.get('generation') ~ ':committed') and states('sensor.agile_heating_dispatch_context') == b.get('dispatch_signature') and (b.get('dispatch_valid_until') | float(0)) > as_timestamp(now()) and (state_attr('sensor.agile_heating_dispatch_context','valid_until') | float(0)) == (b.get('dispatch_valid_until') | float(0)) and 0 <= age < 180 and state_attr('sensor.agile_happy_hours_selector','booking_ready') == true }}"
+        },
+        {
+          "condition": "template",
+          "value_template": "{{ is_state('sensor.agile_happy_hours_selector','recommend') }}"
+        },
+        {
+          "action": "shell_command.agile_happy_hours_execute_reschedule"
+        }
+      ]
+    },
+    {
+      "id": "agile_happy_hours_execute_reschedule",
+      "alias": "Agile Happy Hours - Execute Verified Replacement",
+      "mode": "single",
+      "trigger": [
+        {
+          "platform": "state",
+          "entity_id": [
+            "sensor.agile_happy_hours_selector",
+            "input_boolean.agile_happy_hours_auto_booking",
+            "input_boolean.agile_startup_plan_hold",
+            "input_boolean.agile_control_paused",
+            "input_boolean.agile_energy_live_mode"
+          ]
+        }
+      ],
+      "action": [
+        {
+          "condition": "template",
+          "value_template": "{{ is_state('input_boolean.agile_energy_live_mode','on') and is_state('input_boolean.agile_control_paused','off') and is_state('input_boolean.agile_startup_plan_hold','off') and is_state('input_boolean.agile_happy_hours_auto_booking','on') }}"
+        },
+        {
+          "condition": "template",
+          "value_template": "{% set d=state_attr('sensor.agile_happy_hours_selector','coverage_diagnostics') or {} %}{% set b=d.get('booking_binding',{}) if d is mapping else {} %}{% set age=as_timestamp(now())-as_timestamp(state_attr('sensor.agile_happy_hours_selector','catalogue_fetched_at'),0) %}{{ b is mapping and b.get('generation') and b.get('manifest_sha256') and b.get('booking_inputs_sha256') and b.get('dispatch_signature') and states('input_text.agile_generation_publication_ack') == (b.get('generation') ~ ':committed') and states('sensor.agile_heating_dispatch_context') == b.get('dispatch_signature') and (b.get('dispatch_valid_until') | float(0)) > as_timestamp(now()) and (state_attr('sensor.agile_heating_dispatch_context','valid_until') | float(0)) == (b.get('dispatch_valid_until') | float(0)) and 0 <= age < 180 and state_attr('sensor.agile_happy_hours_selector','booking_ready') == true }}"
+        },
+        {
+          "condition": "template",
+          "value_template": "{{ is_state('sensor.agile_happy_hours_selector','reschedule') }}"
+        },
+        {
+          "action": "shell_command.agile_happy_hours_execute_reschedule"
+        }
+      ]
+    },
+    {
+      "id": "agile_happy_hours_refresh_shared_plunge_rates",
+      "alias": "Agile Happy Hours - Refresh Shared Plunge Rates",
+      "mode": "queued",
+      "trigger": [
+        {
+          "platform": "state",
+          "entity_id": "sensor.agile_happy_hours_selector",
+          "attribute": "confirmed_happy_hours",
+          "id": "rates"
+        },
+        {
+          "platform": "state",
+          "entity_id": "event.octopus_energy_a_youraccount_octoplus_power_up_events",
+          "id": "rates"
+        },
+        {
+          "platform": "state",
+          "entity_id": "sensor.agile_happy_hours_selector",
+          "id": "watchdog"
+        },
+        {
+          "platform": "time_pattern",
+          "minutes": "/5",
+          "id": "watchdog"
+        }
+      ],
+      "action": [
+        {
+          "choose": [
+            {
+              "conditions": "{{ trigger.id == 'rates' }}",
+              "sequence": [
+                {
+                  "delay": "00:00:05"
+                },
+                {
+                  "action": "homeassistant.update_entity",
+                  "target": {
+                    "entity_id": "sensor.agile_import_rates_projected_feed"
+                  }
+                }
+              ]
+            },
+            {
+              "conditions": "{{ trigger.id == 'watchdog' }}",
+              "sequence": [
+                {
+                  "if": [
+                    {
+                      "condition": "template",
+                      "value_template": "{% set d=state_attr('sensor.agile_happy_hours_selector','coverage_diagnostics') or {} %}{% set attention=d.get('booking_attention',{}) if d is mapping else {} %}{% set reason=state_attr('sensor.agile_happy_hours_selector','reason') | default('',true) | string %}{% set age=as_timestamp(now())-as_timestamp(state_attr('sensor.agile_happy_hours_selector','generated_at'),0) %}{{ is_state('input_boolean.agile_happy_hours_auto_booking','on') and ((attention is mapping and attention.get('needed') == true) or reason.startswith('Live input fetch failed:') or states('sensor.agile_happy_hours_selector') in ['unknown','unavailable','none',''] or age < 0 or age > 1200) }}"
+                    }
+                  ],
+                  "then": [
+                    {
+                      "action": "persistent_notification.create",
+                      "data": {
+                        "notification_id": "agile_happy_hours_watchdog",
+                        "title": "Happy Hour booking needs attention",
+                        "message": "{% set d=state_attr('sensor.agile_happy_hours_selector','coverage_diagnostics') or {} %}{% set a=d.get('booking_attention',{}) if d is mapping else {} %}{% set reason=state_attr('sensor.agile_happy_hours_selector','reason') | default('',true) | string %}{{ a.get('reason') if a is mapping and a.get('reason') else reason if reason.startswith('Live input fetch failed:') else 'The Happy Hours selector is unavailable or its result is stale. Check Home Assistant and available Octopus offers.' }}"
+                      }
+                    }
+                  ],
+                  "else": [
+                    {
+                      "action": "persistent_notification.dismiss",
+                      "data": {
+                        "notification_id": "agile_happy_hours_watchdog"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "max": 10
+    }
+  ]
+}

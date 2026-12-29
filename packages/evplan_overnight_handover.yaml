@@ -1,0 +1,779 @@
+# EV plan - Phase 3 v2: the 23:30 overnight handover cycle (replaces the one-time Tesla schedule backstop).
+#
+# User (28 Nov 2026): at 23:30 Octopus smart charging goes OFF and HA controls each car by hand through
+# the night cheap rate. Smart charging then goes back ON at a time chosen so that Octopus generates the additional
+# slots AFTER the night cheap rate, timed to when each car needs them (Actual Leave-By and target).
+#
+# Cycle, per car that is home, plugged in and Octopus-managed:
+#   23:30   smart charging OFF (only if Tesla commands are allowed; otherwise Octopus keeps control and User is told).
+#   night   HA starts / stops the car by hand (switch.*_charge, wake button first if the car sleeps) so the car reaches
+#           its NIGHT target by 05:30. Night target = Leave target minus the share that post-05:30 Octopus slots can
+#           cover before the Actual Leave-By (same cover rule as Phase 3 v1: window x kW x reliability).
+#           A car with a Leave-By before 05:30 has no post-night share: its night target is the Leave target.
+#           In the hour before Leave-By HA also refreshes the car and, if the wall is feeding cabin/battery conditioning
+#           while the car is not charging (28 Nov 04:00: EV1 lost 3 % to scheduled preconditioning), it starts a charge.
+#   re-on   Smart charging goes back ON at 05:30 for every car the handover owns (HC-105, 29 Dec 2026: also
+#           when there are no morning cover slots, the cover plan is unavailable, or it is a plunge / happy-hour).
+#           When the battery cover plan is available (and it is not a plunge / happy-hour),
+#           smart charging goes back ON at 05:30. Do not write Leave-By / 100 at handback:
+#           steering holds Ready-By 05:30 and the overnight cover target until the first
+#           morning batch (~20 min before the first morning slot), then claims hour-sized
+#           batches so Octopus does not add slots before the morning block. The car still
+#           reaches Leave-By SoC in that morning window. If the cover plan is unavailable
+#           or it is a plunge / happy-hour, the older re-enable at max(05:30, Leave-By
+#           - (remaining kWh / kW x 60 x 1.5 + margin)) is retired (HC-105): back ON at 05:30 too, and
+#           nothing is written to Leave-By / target at handback (steering owns Ready-By). No share left:
+#           back ON at 05:30.
+#   safety  Tesla command allowance (agile_tesla_api_command_allowed) is honoured. Any failure (commands exhausted,
+#           car unplugged/away, master off, 12:00 backstop) hands the car straight back: smart charging ON + phone alert.
+#
+# HC-66 (staged, 8 Dec 2026): the night target now also respects what the post-05:30 Octopus slots can really cover before the
+# Actual Leave-By (Octopus's own 6 h cap hours left for the noon-to-noon period, then a fresh 6 h after noon). The cover-plan
+# snapshot can only raise the target, never lower it below that need, so a car that Octopus cannot finish in time is charged
+# by hand overnight to the level that leaves exactly what the slots can cover. Leave-By is the Actual Leave-By only (no IOG
+# Ready-By / 09:00 fallback). A manual charge still running at 05:30 is stopped (unless Octopus is dispatching) before smart
+# charging goes back on. Manual start/stop commands are recorded in the Tesla API cost tracker.
+#
+# Never touches bump charge, Go Max (iog_*) files, the inverter, or the Octopus select/number directly.
+# Master default OFF. Rollback: master off (hands everything back), remove this file, reload helpers/script/automation.
+
+input_boolean:
+  evplan_handover_enabled:
+    name: EV Plan - Phase 3 v2 overnight handover master
+    icon: mdi:car-clock
+  evplan_handover_respect_lockout:
+    name: EV Plan - Phase 3 v2 honour Tesla command allowance
+  evplan_handover_defaults_applied:
+    name: EV Plan - Phase 3 v2 defaults applied
+  evplan_ev1_handover_owned:
+    name: EV Plan - EV1 smart charging held off by the handover
+  evplan_ev2_handover_owned:
+    name: EV Plan - EV2 smart charging held off by the handover
+  evplan_ev1_handover_blocked:
+    name: EV Plan - EV1 handed back tonight (no retry until next 23:30)
+  evplan_ev2_handover_blocked:
+    name: EV Plan - EV2 handed back tonight (no retry until next 23:30)
+
+input_number:
+  evplan_handover_ev_kw:
+    name: EV Plan - Phase 3 v2 charge power
+    min: 2
+    max: 11
+    step: 0.1
+    mode: box
+  evplan_handover_reliability:
+    name: EV Plan - Phase 3 v2 post-05:30 reliability
+    min: 0
+    max: 1
+    step: 0.05
+    mode: box
+  evplan_handover_margin_min:
+    name: EV Plan - Phase 3 v2 Leave-By margin
+    min: 0
+    max: 180
+    step: 5
+    mode: box
+  evplan_handover_deadband_kwh:
+    name: EV Plan - Phase 3 v2 start deadband
+    min: 0
+    max: 3
+    step: 0.1
+    mode: box
+  evplan_handover_preleave_min:
+    name: EV Plan - Phase 3 v2 pre-Leave-By refresh window
+    min: 0
+    max: 180
+    step: 5
+    mode: box
+  evplan_handover_max_commands:
+    name: EV Plan - Phase 3 v2 max start/stop commands per car per night
+    min: 1
+    max: 20
+    step: 1
+    mode: box
+  evplan_ev1_handover_cmds:
+    name: EV Plan - EV1 handover commands tonight
+    min: 0
+    max: 99
+    step: 1
+    mode: box
+  evplan_ev2_handover_cmds:
+    name: EV Plan - EV2 handover commands tonight
+    min: 0
+    max: 99
+    step: 1
+    mode: box
+
+input_datetime:
+  evplan_ev1_handover_last_cmd:
+    name: EV Plan - EV1 last handover command
+    has_date: true
+    has_time: true
+  evplan_ev2_handover_last_cmd:
+    name: EV Plan - EV2 last handover command
+    has_date: true
+    has_time: true
+
+input_text:
+  evplan_handover_status:
+    name: EV Plan - Phase 3 v2 status
+    max: 255
+  evplan_handover_alerted:
+    name: EV Plan - Phase 3 v2 last alert key
+    max: 255
+
+script:
+  evplan_handover_plan:
+    alias: EV Plan - Phase 3 v2 compute the overnight plan (returns plan)
+    mode: parallel
+    sequence:
+      - variables:
+          plan: >-
+            {% set kw = states('input_number.evplan_handover_ev_kw') | float(3.5) %}
+            {% set rel = states('input_number.evplan_handover_reliability') | float(0.5) %}
+            {% set margin = states('input_number.evplan_handover_margin_min') | float(60) %}
+            {% set db = states('input_number.evplan_handover_deadband_kwh') | float(0.3) %}
+            {% set pre = states('input_number.evplan_handover_preleave_min') | float(60) %}
+            {% set nowts = as_timestamp(now()) %}
+            {% set s = as_timestamp(today_at('23:30') if now().hour >= 12 else today_at('23:30') - timedelta(days=1)) %}
+            {% set t530 = s + 21600 %}
+            {% set in_night = s <= nowts < t530 %}
+            {% set bad = ['unknown', 'unavailable', 'none', ''] %}
+            {% set CARS = {
+              'ev1': {'vin': 'YOUR_EV1_VIN', 'soc': 'sensor.ev1_battery_level', 'cached': 'input_number.agile_ev_ev1_persistent_soc',
+                        'pack': 'input_number.agile_ev_battery_capacity_kwh', 'trk': 'device_tracker.ev1_location', 'cab': 'binary_sensor.ev1_charge_cable',
+                        'unifi': 'device_tracker.ev1_unifi', 'lasthome': 'input_boolean.agile_ev_ev1_last_home', 'hctx': 'ev1_home_charge_context',
+                        'charging': 'sensor.ev1_charging', 'sw': 'switch.ev1_charge', 'managed': 'input_boolean.iog_octopus_managed_ev1',
+                        'smart': 'switch.octopus_energy_your_octopus_ev1_device_id_intelligent_smart_charge',
+                        'cap': 'sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_charge_cap_hours',
+                        'disp': 'binary_sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatching'},
+              'ev2': {'vin': 'YOUR_EV2_VIN', 'soc': 'sensor.battery_level', 'cached': 'input_number.agile_ev_ev2_persistent_soc',
+                         'pack': 'input_number.agile_ev2_battery_capacity_kwh', 'trk': 'device_tracker.location', 'cab': 'binary_sensor.charge_cable',
+                         'unifi': 'device_tracker.ev2_unifi', 'lasthome': 'input_boolean.agile_ev_ev2_last_home', 'hctx': 'ev2_home_charge_context',
+                         'charging': 'sensor.charging', 'sw': 'switch.charge', 'managed': 'input_boolean.iog_octopus_managed_ev2',
+                         'smart': 'switch.octopus_energy_your_octopus_ev2_device_id_intelligent_smart_charge',
+                         'cap': 'sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_charge_cap_hours',
+                         'disp': 'binary_sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatching'}} %}
+            {% set wc1 = states('sensor.wall_connector_vehicle') | string | trim | upper %}
+            {% set wc2 = states('sensor.wall_connector_vehicle_2') | string | trim | upper %}
+            {% set ns = namespace(cars={}) %}
+            {% for car, c in CARS.items() %}
+              {% set live = states(c.soc) %}
+              {% set cached = states(c.cached) | float(-1) %}
+              {% set asleep = live in bad %}
+              {% set soc = (live | float(-1)) if not asleep else (cached if 0 < cached <= 100 else -1) %}
+              {% set wc_vin = wc1 == c.vin or wc2 == c.vin %}
+              {% set wc_kw = (states('sensor.wall_connector_power') | float(0) if wc1 == c.vin else (states('sensor.wall_connector_power_2') | float(0) if wc2 == c.vin else 0)) %}
+              {% set trk = states(c.trk) %}
+              {% set cab = states(c.cab) %}
+              {% set hctx = state_attr('binary_sensor.agile_ev_home_charge_context', c.hctx) is sameas true %}
+              {% if wc_vin %}
+                {% set home = true %}{% set plugged = true %}
+              {% else %}
+                {% set home = trk == 'home' or (trk in bad and (is_state(c.unifi, 'home') or (is_state(c.lasthome, 'on') and hctx))) %}
+                {% set plugged = cab == 'on' or (cab in bad and hctx) %}
+              {% endif %}
+              {% set pack = states(c.pack) | float(60) %}
+              {# HC-66: Leave-By is the Actual Leave-By only (input_datetime.evplan_<car>_leave_by); the IOG Ready-By is a steering output and is never read
+                 as a deadline. If the Actual Leave-By cannot be read the car is planned to be full by 05:30 (charged by hand overnight), never a guessed time. #}
+              {% set lb = states('input_datetime.evplan_' ~ car ~ '_leave_by') %}
+              {% set lb_ok = lb | length >= 5 and lb not in bad %}
+              {% set tgt = states('input_number.evplan_' ~ car ~ '_leave_target') | float(-1) %}
+              {% set tgt = tgt if 0 < tgt <= 100 else 100 %}
+              {% set lbh = lb[0:2] | int(0) if lb_ok else 5 %}{% set lbm = lb[3:5] | int(0) if lb_ok else 30 %}
+              {% set leave = as_timestamp(today_at('%02d:%02d' | format(lbh, lbm)) - timedelta(days=1)) %}
+              {% set leave = leave + 86400 if leave <= s else leave %}
+              {% set leave = leave + 86400 if leave <= s else leave %}
+              {% set leave = leave + 86400 if leave <= s else leave %}
+              {% set leave = leave if lb_ok else t530 %}
+              {% set need = [0, (tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+              {# HC-66: hours that post-05:30 Octopus slots can really give before Leave-By. Cap hours used come from Octopus's own figure for the
+                 noon-to-noon period that holds tonight (6 h minus used); a Leave-By after noon also gets the fresh 6 h that starts at 12:00.
+                 Manual (hand) charging does not count toward the cap. If Octopus's figure cannot be read, assume none is left (charge by hand). #}
+              {# HC-101: use the car's actual full-rate power (32 A x 0.226 = 7.232 kW for EV1 alone; 16 A x 0.226 = 3.616 kW for EV2 or shared),
+                 apply Leave-By margin to the wall-clock deadline (leave_eff) rather than subtracting it from remaining Octopus cap hours, and do not
+                 halve cap hours again with reliability (cap_left_h already bounds what Octopus can grant). #}
+              {% set ev2_on = is_state('input_boolean.evplan_ev2_present', 'on') %}
+              {% set car_kw = 3.616 if (car == 'ev2' or ev2_on) else 7.232 %}
+              {% set noon = s + 45000 %}
+              {% set cap_used = states(c.cap) | float(-1) %}
+              {% set cap_left_h = [0, 6 - cap_used] | max if cap_used >= 0 else 0 %}
+              {% set leave_eff = leave - margin * 60 %}
+              {% set pre_h = [0, ([leave_eff, noon] | min) - t530] | max / 3600 %}
+              {% set late_h = [0, leave_eff - noon] | max / 3600 %}
+              {% set slot_h = [pre_h, cap_left_h] | min + [late_h, 6] | min %}
+              {% set post_h = slot_h %}
+              {% set cover = ([need, post_h * car_kw] | min) if post_h > 0 else 0 %}
+              {% set night_tgt = [0, tgt - cover / pack * 100] | max %}
+              {% set slots_tgt = night_tgt %}
+              {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+              {% set lead_min = (cover / car_kw * 60 * 1.5 + margin) if cover > 0.05 else 0 %}
+              {% set _raw = state_attr('sensor.evplan_cover_plan', 'plan') %}
+              {% set cov = _raw if _raw is mapping else (_raw | from_json if _raw else {}) %}
+              {% set cov_ok = states('sensor.evplan_cover_plan') not in bad %}
+              {% set use_cover = cov_ok and (cov.get('morning_starts') or []) and not (cov.get('plunge_or_happy_hour') | default(false) | bool) %}
+              {% if use_cover %}
+                {% set ot = cov.get('overnight_target_pct') %}
+                {% set snap_tgt = states('input_number.evplan_overnight_target_snapshot') | int(0) %}
+                {% set snap_day = states('input_text.evplan_overnight_target_snapshot_day') %}
+                {% set today = now().strftime('%Y-%m-%d') %}
+                {% set yest = (now() - timedelta(days=1)).strftime('%Y-%m-%d') %}
+                {% set hm = now().hour * 60 + now().minute %}
+                {% set snap_ok = (50 <= snap_tgt <= 100) and ((hm >= 720 and snap_day == today) or (hm < 720 and snap_day == yest)) %}
+                {% if snap_ok %}
+                  {% set night_tgt = [snap_tgt, slots_tgt] | min %}
+                  {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+                {% elif ot is not none and ot != '' %}
+                  {% set night_tgt = [[0, [100, ot | float(night_tgt) | round(0)] | min] | max, slots_tgt] | min %}
+                  {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+                {% endif %}
+                {% set reenable = t530 %}
+                {% set write_leave_prefs = false %}
+              {% else %}
+                {# HC-105 (29 Dec 2026): User's design (7 Dec 2026) is smart charging back ON at 05:30 in every
+                   case, with steering then choosing the morning slots through Ready-By. The old delayed re-enable
+                   max(05:30, Leave-By - (remaining kWh / kW x 60 x 1.5 + margin)) left EV1 without a dispatch
+                   when there were no morning house-battery slots, so it is no longer used here. #}
+                {% set reenable = t530 %}
+                {# HC-48: give_back turns smart charging back on only. It must
+                   not write Octopus Ready-By or target (the old branch used to
+                   write Leave-By when morning cover slots were missing). #}
+                {% set write_leave_prefs = false %}
+              {% endif %}
+              {# HC-66: the cover-plan / 22:30 snapshot target may raise the night target but never lower it below what the post-05:30 slots cannot cover. #}
+              {% set night_tgt = [night_tgt, slots_tgt] | max %}
+              {% set need_night = [0, (night_tgt - soc) / 100 * pack] | max if soc >= 0 else 0 %}
+              {% set charging = is_state(c.sw, 'on') or is_state(c.charging, 'charging') %}
+              {% set hvac_draw = wc_kw > 0.5 and not charging %}
+              {% set preleave = (leave - pre * 60) <= nowts < leave and in_night %}
+              {% set managed = is_state(c.managed, 'on') %}
+              {% set avail = home and plugged and managed and soc >= 0 %}
+              {% set want = avail and in_night and need_night >= db %}
+              {% set hold = avail and preleave and hvac_draw and (tgt >= 99.5 or soc < tgt) %}
+              {# HC-79: skip the start entirely when the car says complete or is at 99 % or more (Fleet float if known, else the whole-number level) #}
+              {% set fl = states('sensor.ev1_fleet_soc') | float(-1) if car == 'ev1' else -1 %}
+              {% set skip_start = is_state(c.charging, 'complete') or ((fl if fl >= 0 else soc) >= 99) %}
+              {% set would_want = avail and need_night >= db and not skip_start %}
+              {% set want = want and not skip_start %}
+              {% set hold = hold and not skip_start %}
+              {% set stop = charging and in_night and soc >= 0 and soc >= night_tgt and night_tgt < 99.5 and need_night < 0.05 %}
+              {% set ns.cars = dict(ns.cars, **{car: dict(avail=avail, home=home, plugged=plugged, managed=managed, soc=soc, soc_src=('none' if soc < 0 else ('cached' if asleep else 'live')),
+                    wc_vin=wc_vin, wc_kw=wc_kw, target=tgt, night_target=night_tgt | round(1), pack=pack, leave_ts=leave, need_kwh=need | round(2), cover_kwh=cover | round(2),
+                    need_night_kwh=need_night | round(2), slots_target=slots_tgt | round(1), slot_h=slot_h | round(2), cap_left_h=cap_left_h | round(2), cap_ok=(cap_used >= 0),
+                    leave_by_ok=lb_ok, dispatching=is_state(c.disp, 'on'), reenable_ts=reenable, charging=charging, hvac_draw=hvac_draw, preleave=preleave,
+                    want_charge=want, hold_charge=hold, stop_charge=stop, sw=c.sw, smart=c.smart, charging_sensor=c.charging,
+                    write_leave_prefs=write_leave_prefs,
+                    complete=is_state(c.charging, 'complete'), skip_start=skip_start, would_want=would_want,
+                    ready_by=(('%02d:%02d' | format((lbh + (1 if lbm > 30 else 0)) % 24, 0 if lbm > 30 else (30 if lbm > 0 else 0))) if lb_ok else ''))}) %}
+            {% endfor %}
+            {{ dict(session_start=s, t530=t530, in_night=in_night, cars=ns.cars) }}
+      - stop: done
+        response_variable: plan
+
+  evplan_handover_give_back:
+    alias: EV Plan - Phase 3 v2 hand one car back to Octopus (smart charging ON)
+    mode: parallel
+    fields:
+      car:
+        required: true
+      reason:
+        required: true
+      write_prefs:
+        default: false
+      ready:
+        default: ""
+      target:
+        default: 100
+      alert:
+        default: false
+    sequence:
+      - variables:
+          smart: "{{ {'ev1': 'switch.octopus_energy_your_octopus_ev1_device_id_intelligent_smart_charge', 'ev2': 'switch.octopus_energy_your_octopus_ev2_device_id_intelligent_smart_charge'}[car] }}"
+      - if:
+          - condition: template
+            value_template: "{{ write_prefs | bool(false) and ready != '' and states('script.evplan_steer_write_preferences') not in ['unavailable'] }}"
+        then:
+          - action: script.evplan_steer_write_preferences
+            continue_on_error: true
+            data:
+              car: "{{ car }}"
+              ready: "{{ ready }}"
+              target: "{{ target | int }}"
+      - action: switch.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ smart }}"
+      - action: "input_boolean.turn_off"
+        target:
+          entity_id: "input_boolean.evplan_{{ car }}_handover_owned"
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.evplan_handover_status
+        data:
+          value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car ~ ': ' ~ reason ~ ', smart charging on')[:255] }}"
+      - if:
+          - condition: template
+            value_template: "{{ alert | bool(false) }}"
+        then:
+          - action: script.agile_notify_user_phone
+            continue_on_error: true
+            data:
+              title: "EV plan - {{ car }} handed back to Octopus"
+              message: "{{ reason }}. Smart charging is back on for {{ car }}."
+              tag: "evplan-handover-{{ car }}"
+
+  evplan_handover_command_car:
+    alias: EV Plan - Phase 3 v2 start or stop one car by hand
+    mode: parallel
+    fields:
+      car:
+        required: true
+      action:
+        required: true
+    sequence:
+      - variables:
+          sw: "{{ {'ev1': 'switch.ev1_charge', 'ev2': 'switch.charge'}[car] }}"
+          wake: "{{ {'ev1': 'button.ev1_wake', 'ev2': 'button.wake'}[car] }}"
+          stat: "{{ {'ev1': 'binary_sensor.ev1_status', 'ev2': 'binary_sensor.your_ev2_legacy_device_id_status'}[car] }}"
+          chg: "{{ {'ev1': 'sensor.ev1_charging', 'ev2': 'sensor.charging'}[car] }}"
+          fsoc: "{{ {'ev1': 'sensor.ev1_fleet_soc', 'ev2': ''}[car] }}"
+          soc_ent: "{{ {'ev1': 'sensor.ev1_battery_level', 'ev2': 'sensor.battery_level'}[car] }}"
+          amps_ent: "{{ {'ev1': 'number.ev1_charge_current', 'ev2': 'number.charge_current'}[car] }}"
+          amps: "{{ [8, [{'ev1': 32, 'ev2': 16}[car], 32] | min] | max }}"
+      # HC-79: car complete or at 99 % or more: nothing to start. No wake, no command, no attempt counted.
+      - variables:
+          fl: "{{ states(fsoc) | float(-1) if fsoc != '' else -1 }}"
+      - if:
+          - condition: template
+            value_template: "{{ action == 'start' and (is_state(chg, 'complete') or ((fl if fl >= 0 else states(soc_ent) | float(-1)) >= 99)) }}"
+        then:
+          - stop: "car complete or at 99 % or more, nothing to start"
+      # HC-79: status-sensor wake, beside the existing unknown/unavailable wake below. Car asleep per binary_sensor.ev1_status: press, 15 s, press, 1 s, refresh.
+      - if:
+          - condition: template
+            value_template: "{{ action == 'start' and is_state(stat, 'off') and states(sw) not in ['unknown', 'unavailable'] }}"
+        then:
+          - action: button.press
+            continue_on_error: true
+            target:
+              entity_id: "{{ wake }}"
+          - delay: "00:00:15"
+          - action: button.press
+            continue_on_error: true
+            target:
+              entity_id: "{{ wake }}"
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            continue_on_error: true
+            target:
+              entity_id: "{{ chg }}"
+      - if:
+          - condition: template
+            value_template: "{{ action == 'start' and states(sw) in ['unknown', 'unavailable'] }}"
+        then:
+          - action: button.press
+            continue_on_error: true
+            target:
+              entity_id: "{{ wake }}"
+          - wait_template: "{{ states(sw) not in ['unknown', 'unavailable'] }}"
+            timeout: "00:00:45"
+            continue_on_timeout: true
+      # HC-79: existing branch above pressed once and waited up to 45 s. If the switch still does not read known, press again, 1 s, refresh.
+      - if:
+          - condition: template
+            value_template: "{{ action == 'start' and states(sw) in ['unknown', 'unavailable'] }}"
+        then:
+          - delay: "00:00:15"
+          - action: button.press
+            continue_on_error: true
+            target:
+              entity_id: "{{ wake }}"
+          - delay: "00:00:01"
+          - action: homeassistant.update_entity
+            continue_on_error: true
+            target:
+              entity_id: "{{ chg }}"
+      # HC-79: the wake may have refreshed the car: re-check complete / 99 % before sending anything
+      - variables:
+          fl: "{{ states(fsoc) | float(-1) if fsoc != '' else -1 }}"
+      - if:
+          - condition: template
+            value_template: "{{ action == 'start' and (is_state(chg, 'complete') or ((fl if fl >= 0 else states(soc_ent) | float(-1)) >= 99)) }}"
+        then:
+          - stop: "car complete or at 99 % or more after wake, nothing to start"
+      - action: script.agile_tesla_api_record_call
+        continue_on_error: true
+        data:
+          command_signature: "evplan_handover_{{ car }}_{{ action }}"
+          reason: "overnight manual charge {{ action }} ({{ car }})"
+      # HC-79: set the amps before the start, not a bare switch-on
+      - if:
+          - condition: template
+            value_template: "{{ action == 'start' }}"
+        then:
+          - action: number.set_value
+            continue_on_error: true
+            target:
+              entity_id: "{{ amps_ent }}"
+            data:
+              value: "{{ amps }}"
+          - delay: "00:00:02"
+      - action: "switch.turn_{{ 'on' if action == 'start' else 'off' }}"
+        continue_on_error: true
+        target:
+          entity_id: "{{ sw }}"
+      - action: input_number.set_value
+        target:
+          entity_id: "input_number.evplan_{{ car }}_handover_cmds"
+        data:
+          value: "{{ [states('input_number.evplan_' ~ car ~ '_handover_cmds') | float(0) + 1, 99] | min }}"
+      # HC-79: a start Tesla refused because the car is complete is not a failed attempt: take the count back off
+      - if:
+          - condition: template
+            value_template: "{{ action == 'start' and is_state(chg, 'complete') }}"
+        then:
+          - action: input_number.set_value
+            target:
+              entity_id: "input_number.evplan_{{ car }}_handover_cmds"
+            data:
+              value: "{{ [states('input_number.evplan_' ~ car ~ '_handover_cmds') | float(0) - 1, 0] | max }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: "input_datetime.evplan_{{ car }}_handover_last_cmd"
+        data:
+          datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+
+automation:
+  - id: evplan_handover_new_night
+    alias: EV Plan - Phase 3 v2 23:29 Reset Tonight's Counters
+    mode: single
+    triggers:
+      - trigger: time
+        at: "23:29:30"
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id:
+            - input_number.evplan_ev1_handover_cmds
+            - input_number.evplan_ev2_handover_cmds
+        data:
+          value: 0
+      - action: input_boolean.turn_off
+        target:
+          entity_id:
+            - input_boolean.evplan_ev1_handover_blocked
+            - input_boolean.evplan_ev2_handover_blocked
+
+  - id: evplan_handover_control
+    alias: EV Plan - Phase 3 v2 Overnight Handover Control (every minute)
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+      - trigger: state
+        entity_id:
+          - sensor.wall_connector_vehicle
+          - sensor.wall_connector_vehicle_2
+    conditions:
+      - condition: state
+        entity_id: input_boolean.evplan_handover_enabled
+        state: "on"
+      - condition: state
+        entity_id: input_select.energy_import_tariff
+        state: "Intelligent Go Max"
+    actions:
+      - action: script.evplan_handover_plan
+        response_variable: p
+      - variables:
+          plan: "{{ p }}"
+          allowed: >-
+            {{ is_state('binary_sensor.agile_tesla_api_command_allowed', 'on')
+               or not is_state('input_boolean.evplan_handover_respect_lockout', 'on') }}
+          maxc: "{{ states('input_number.evplan_handover_max_commands') | float(6) }}"
+      - repeat:
+          for_each: "{{ ['ev1'] if not is_state('input_boolean.evplan_ev2_present', 'on') else ['ev1', 'ev2'] }}"
+          sequence:
+            - variables:
+                car: "{{ repeat.item }}"
+                x: "{{ plan.cars[car] }}"
+                owned: "{{ is_state('input_boolean.evplan_' ~ car ~ '_handover_owned', 'on') }}"
+                blocked: "{{ is_state('input_boolean.evplan_' ~ car ~ '_handover_blocked', 'on') }}"
+                cmds: "{{ states('input_number.evplan_' ~ car ~ '_handover_cmds') | float(0) }}"
+                last_cmd: "{{ as_timestamp(states('input_datetime.evplan_' ~ car ~ '_handover_last_cmd'), 0) | float(0) }}"
+                cooldown_ok: "{{ (as_timestamp(now()) - last_cmd) >= 300 }}"
+            - choose:
+                # 1. owned: re-enable time reached, car gone, or 12:00 backstop -> hand back
+                - conditions:
+                    - condition: template
+                      value_template: >-
+                        {{ owned and (as_timestamp(now()) >= x.reenable_ts or not x.avail or as_timestamp(now()) < plan.session_start) }}
+                  sequence:
+                    - if:
+                        - condition: template
+                          value_template: >-
+                            {{ x.avail and allowed and x.charging and is_state(x.sw, 'on') and not x.dispatching
+                               and as_timestamp(now()) >= plan.t530 and cooldown_ok and cmds < maxc }}
+                      then:
+                        - action: script.evplan_handover_command_car
+                          data:
+                            car: "{{ car }}"
+                            action: stop
+                        - action: input_text.set_value
+                          target:
+                            entity_id: input_text.evplan_handover_status
+                          data:
+                            value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car ~ ': manual charge stopped at hand-back (SoC ' ~ (x.soc | round(0) | int) ~ '%)')[:255] }}"
+                    - action: script.evplan_handover_give_back
+                      data:
+                        car: "{{ car }}"
+                        reason: >-
+                          {{ 'smart charging re-enabled for post-night slots (' ~ x.cover_kwh ~ ' kWh before Leave-By)' if x.avail and x.cover_kwh > 0.05
+                             else ('night control finished' if x.avail else 'car not home/plugged/managed any more') }}
+                        write_prefs: false
+                        ready: "{{ x.ready_by }}"
+                        target: "{{ x.target | round(0) | int }}"
+                        alert: "{{ not x.avail and now().hour < 12 and as_timestamp(now()) < x.reenable_ts }}"
+                # 2. owned: commands exhausted while still short -> hand back and tell User
+                - conditions:
+                    - condition: template
+                      value_template: "{{ owned and x.want_charge and not x.charging and cmds >= maxc }}"
+                  sequence:
+                    - action: input_boolean.turn_on
+                      target:
+                        entity_id: "input_boolean.evplan_{{ car }}_handover_blocked"
+                    - action: script.evplan_handover_give_back
+                      data:
+                        car: "{{ car }}"
+                        reason: "{{ maxc | int }} start commands did not get {{ car }} charging (SoC {{ x.soc | round(0) | int }}%, night target {{ x.night_target | round(0) | int }}%)"
+                        alert: true
+                # 3. owned: start by hand
+                - conditions:
+                    - condition: template
+                      value_template: "{{ owned and allowed and (x.want_charge or (x.hold_charge and cmds < 2)) and not x.charging and cooldown_ok and cmds < maxc }}"
+                  sequence:
+                    - action: script.evplan_handover_command_car
+                      data:
+                        car: "{{ car }}"
+                        action: start
+                    - action: input_text.set_value
+                      target:
+                        entity_id: input_text.evplan_handover_status
+                      data:
+                        value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car ~ ': start charge (SoC ' ~ (x.soc | round(0) | int) ~ '%, night target ' ~ (x.night_target | round(0) | int) ~ '%' ~ (', wall feeding conditioning' if x.hold_charge else '') ~ ')')[:255] }}"
+                # 4. owned: stop at the night target (only for targets below 100)
+                - conditions:
+                    - condition: template
+                      value_template: "{{ owned and allowed and x.stop_charge and cooldown_ok and cmds < maxc }}"
+                  sequence:
+                    - action: script.evplan_handover_command_car
+                      data:
+                        car: "{{ car }}"
+                        action: stop
+                    - action: input_text.set_value
+                      target:
+                        entity_id: input_text.evplan_handover_status
+                      data:
+                        value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car ~ ': stop charge at night target ' ~ (x.night_target | round(0) | int) ~ '%')[:255] }}"
+                # 4b. owned, past 05:30 but smart charging not yet due back on: a hand charge must not run on at the day rate
+                - conditions:
+                    - condition: template
+                      value_template: >-
+                        {{ owned and allowed and x.avail and not plan.in_night and as_timestamp(now()) >= plan.t530 and x.charging
+                           and is_state(x.sw, 'on') and not x.dispatching and cooldown_ok and cmds < maxc }}
+                  sequence:
+                    - action: script.evplan_handover_command_car
+                      data:
+                        car: "{{ car }}"
+                        action: stop
+                    - action: input_text.set_value
+                      target:
+                        entity_id: input_text.evplan_handover_status
+                      data:
+                        value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car ~ ': manual charge stopped at 05:30 (SoC ' ~ (x.soc | round(0) | int) ~ '%)')[:255] }}"
+                # 5. not owned, in the night window, car ready: hand over (smart OFF) - but only if Tesla commands are allowed
+                - conditions:
+                    - condition: template
+                      value_template: "{{ not owned and not blocked and x.avail and plan.in_night and as_timestamp(now()) < x.reenable_ts and allowed }}"
+                  sequence:
+                    - action: switch.turn_off
+                      continue_on_error: true
+                      target:
+                        entity_id: "{{ x.smart }}"
+                    # HC-79: do not assume the switch-off worked (9 Dec 23:30: Octopus KT-CT-4358, the switch stayed on). Wait for it to read off, retry twice 60 s apart.
+                    - wait_template: "{{ is_state(x.smart, 'off') }}"
+                      timeout: "00:00:20"
+                      continue_on_timeout: true
+                    - repeat:
+                        count: 2
+                        sequence:
+                          - if:
+                              - condition: template
+                                value_template: "{{ not is_state(x.smart, 'off') }}"
+                            then:
+                              - delay: "00:00:40"
+                              - action: switch.turn_off
+                                continue_on_error: true
+                                target:
+                                  entity_id: "{{ x.smart }}"
+                              - wait_template: "{{ is_state(x.smart, 'off') }}"
+                                timeout: "00:00:20"
+                                continue_on_timeout: true
+                    # HC-79: still not off: do NOT take ownership or log "smart charging off". Log the real state, Octopus stays in charge, the next minute's run tries again.
+                    - if:
+                        - condition: template
+                          value_template: "{{ not is_state(x.smart, 'off') }}"
+                      then:
+                        - action: input_text.set_value
+                          target:
+                            entity_id: input_text.evplan_handover_status
+                          data:
+                            value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car ~ ': Octopus smart charging did not switch off after 3 tries (reads ' ~ states(x.smart) ~ '), Octopus keeps control, will try again')[:255] }}"
+                        - stop: "Octopus smart charging still on, handover not taken"
+                    - action: input_boolean.turn_on
+                      target:
+                        entity_id: "input_boolean.evplan_{{ car }}_handover_owned"
+                    - action: input_text.set_value
+                      target:
+                        entity_id: input_text.evplan_handover_status
+                      data:
+                        value: "{{ (now().strftime('%H:%M') ~ ' ' ~ car ~ ': smart charging off, manual control (SoC ' ~ (x.soc | round(0) | int) ~ '%, night target ' ~ (x.night_target | round(0) | int) ~ '%, post-05:30 slots cover ' ~ x.cover_kwh ~ ' of ' ~ x.need_kwh ~ ' kWh' ~ ('' if x.leave_by_ok else ', Leave-By unreadable') ~ ('' if x.cap_ok else ', Octopus cap unreadable') ~ ', smart back on ' ~ (x.reenable_ts | timestamp_custom('%H:%M')) ~ ')')[:255] }}"
+                # 6. not owned, would hand over, but Tesla commands are blocked: leave Octopus in charge, tell User once per night
+                - conditions:
+                    - condition: template
+                      value_template: >-
+                        {{ not owned and not blocked and x.avail and plan.in_night and not allowed
+                           and (''.join([car, '\x40', (plan.session_start | int) | string])) not in states('input_text.evplan_handover_alerted') }}
+                  sequence:
+                    - action: input_text.set_value
+                      target:
+                        entity_id: input_text.evplan_handover_alerted
+                      data:
+                        value: "{{ ((''.join([car, '\x40', (plan.session_start | int) | string])) ~ ' ' ~ states('input_text.evplan_handover_alerted'))[:200] }}"
+                    - action: script.agile_notify_user_phone
+                      continue_on_error: true
+                      data:
+                        title: EV plan - overnight handover blocked for {{ car }}
+                        message: "Tesla commands are blocked (API lockout / cost guard), so smart charging stays ON and Octopus keeps control of {{ car }} tonight."
+                        tag: "evplan-handover-{{ car }}"
+            # pre-Leave-By refresh of a car we hold (awake cars only report fresh SoC when polled)
+            - if:
+                - condition: template
+                  value_template: "{{ owned and allowed and x.preleave and now().minute % 5 == 0 }}"
+              then:
+                - action: homeassistant.update_entity
+                  continue_on_error: true
+                  target:
+                    entity_id: "{{ x.charging_sensor }}"
+
+  - id: evplan_handover_master_off
+    alias: EV Plan - Phase 3 v2 Master Off Hands Everything Back
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.evplan_handover_enabled
+        to: "off"
+    actions:
+      - repeat:
+          for_each: "{{ ['ev1'] if not is_state('input_boolean.evplan_ev2_present', 'on') else ['ev1', 'ev2'] }}"
+          sequence:
+            - if:
+                - condition: template
+                  value_template: "{{ is_state('input_boolean.evplan_' ~ repeat.item ~ '_handover_owned', 'on') }}"
+              then:
+                - action: script.evplan_handover_give_back
+                  data:
+                    car: "{{ repeat.item }}"
+                    reason: handover master switched off
+
+  - id: evplan_handover_prewake
+    alias: EV Plan - Phase 3 v2 Early Wake EV1 Before The 23:30 Handover
+    description: >-
+      HC-79. 23:25, five minutes before the 23:30 handover, if the handover would start EV1 tonight (same plan as the control automation,
+      including the complete / 99 % skip), press button.ev1_wake, then every 90 s until binary_sensor.ev1_status is on or 23:31 (max 5 presses).
+      No charge commands. Modelled on agile_ev_preslot_wake.yaml (wake_button line 93, already_awake line 113, 90 s retry line 137, button.press with
+      continue_on_error lines 202-203); that old automation stays off because it only runs while the Agile planner may command EV1.
+    mode: single
+    triggers:
+      - trigger: time
+        at: "23:25:00"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.evplan_handover_enabled
+        state: "on"
+      - condition: state
+        entity_id: input_select.energy_import_tariff
+        state: "Intelligent Go Max"
+      - condition: state
+        entity_id: input_boolean.evplan_ev1_handover_owned
+        state: "off"
+    actions:
+      - action: script.evplan_handover_plan
+        response_variable: p
+      - variables:
+          x: "{{ p.cars['ev1'] }}"
+          allowed: >-
+            {{ is_state('binary_sensor.agile_tesla_api_command_allowed', 'on')
+               or not is_state('input_boolean.evplan_handover_respect_lockout', 'on') }}
+      - condition: template
+        value_template: "{{ x.would_want and allowed }}"
+      - repeat:
+          while:
+            - condition: template
+              value_template: "{{ not is_state('binary_sensor.ev1_status', 'on') and now().strftime('%H:%M') < '23:31' and repeat.index <= 5 }}"
+          sequence:
+            - action: button.press
+              continue_on_error: true
+              target:
+                entity_id: button.ev1_wake
+            - wait_template: "{{ is_state('binary_sensor.ev1_status', 'on') }}"
+              timeout: "00:01:30"
+              continue_on_timeout: true
+
+  - id: evplan_handover_defaults
+    alias: EV Plan - Phase 3 v2 First-Boot Defaults (once)
+    mode: single
+    triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.evplan_handover_defaults_applied
+        state: "off"
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_handover_ev_kw
+        data:
+          value: 3.5
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_handover_reliability
+        data:
+          value: 0.5
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_handover_margin_min
+        data:
+          value: 60
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_handover_deadband_kwh
+        data:
+          value: 0.3
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_handover_preleave_min
+        data:
+          value: 60
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.evplan_handover_max_commands
+        data:
+          value: 6
+      - action: input_boolean.turn_on
+        target:
+          entity_id:
+            - input_boolean.evplan_handover_respect_lockout
+            - input_boolean.evplan_handover_defaults_applied

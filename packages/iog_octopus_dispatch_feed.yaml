@@ -1,0 +1,63 @@
+# hc48c (7 Dec 2026): detect Octopus intelligent-dispatch data that has stopped refreshing and recover it.
+# 5 Dec 19:30 -> 7 Dec 18:15 GMT the Octopus integration kept serving cached (empty) planned dispatches while
+# Octopus's API returned KT-CT-4340 "Unable to fetch planned dispatches" / KT-CT-4360. A manual reload of config
+# entry A-YOURACCOUNT at 18:15 GMT restored it. The integration refreshes dispatches every 3 minutes and records the
+# last SUCCESSFUL fetch in its own diagnostic sensor (state = last_retrieved, attrs attempts/last_error).
+# Requires (one-off registry change, part of this deploy): enable
+#   sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatches_data_last_retrieved
+#   sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatches_data_last_retrieved
+# Rollback: delete this file, ha core check, reload template + automation.
+template:
+  - binary_sensor:
+      - name: IOG Octopus Dispatch Feed Stale
+        unique_id: iog_octopus_dispatch_feed_stale
+        default_entity_id: binary_sensor.iog_octopus_dispatch_feed_stale
+        icon: mdi:cloud-alert
+        # On when a car's dispatch data has not been fetched successfully for 20 min (about 6 missed 3-minute refreshes).
+        # A sensor that is unavailable/unknown is not counted (cannot tell), so a disabled sensor never triggers a reload.
+        state: >-
+          {% set ns = namespace(stale=false) %}
+          {% set cars = ['your_octopus_ev1_device_id'] + (['your_octopus_ev2_device_id'] if is_state('input_boolean.evplan_ev2_present', 'on') else []) %}
+          {% for dev in cars %}
+            {% set ts = as_timestamp(states('sensor.octopus_energy_' ~ dev ~ '_intelligent_dispatches_data_last_retrieved'), none) %}
+            {% if ts is not none and (as_timestamp(now()) - ts) > 1200 %}{% set ns.stale = true %}{% endif %}
+          {% endfor %}
+          {{ is_state('input_select.energy_import_tariff', 'Intelligent Go Max') and ns.stale }}
+        attributes:
+          ev1_last_retrieved: "{{ states('sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatches_data_last_retrieved') }}"
+          ev1_last_error: "{{ state_attr('sensor.octopus_energy_your_octopus_ev1_device_id_intelligent_dispatches_data_last_retrieved', 'last_error') }}"
+          ev2_last_retrieved: "{{ states('sensor.octopus_energy_your_octopus_ev2_device_id_intelligent_dispatches_data_last_retrieved') }}"
+
+automation:
+  - id: iog_octopus_dispatch_feed_recover
+    alias: IOG - Reload Octopus when dispatch data stops refreshing (hc48c)
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.iog_octopus_dispatch_feed_stale
+        to: "on"
+      - trigger: time_pattern
+        minutes: "/15"
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.iog_octopus_dispatch_feed_stale
+        state: "on"
+      # at most one reload an hour, so a long Octopus outage is not hammered
+      - condition: template
+        value_template: >-
+          {{ this.attributes.last_triggered is none
+             or (as_timestamp(now()) - as_timestamp(this.attributes.last_triggered, 0)) > 3600 }}
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: iog_octopus_dispatch_feed_stale
+          title: Octopus dispatch data stopped refreshing
+          message: >-
+            EV1 dispatch data last fetched {{ state_attr('binary_sensor.iog_octopus_dispatch_feed_stale', 'ev1_last_retrieved') }}
+            (last error: {{ state_attr('binary_sensor.iog_octopus_dispatch_feed_stale', 'ev1_last_error') }}).
+            Reloading the Octopus integration at {{ now().strftime('%H:%M') }}.
+      - action: homeassistant.reload_config_entry
+        continue_on_error: true
+        data:
+          entry_id: your_octopus_config_entry_id
