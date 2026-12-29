@@ -1,0 +1,263 @@
+# Reporting-only entities for Home and Costs dashboards.
+template:
+  - sensor:
+      - default_entity_id: sensor.octopus_display_import_cost_today
+        unique_id: octopus_display_import_cost_today
+        name: Display Import Cost Today
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set amount = state_attr('sensor.octopus_reconciled_import_cost', 'today_gbp') %}
+            {% set local_day = state_attr('sensor.octopus_reconciled_import_cost', 'today_date') %}
+            {% if is_number(amount) and (not local_day or local_day == now().date().isoformat()) %}
+              {{ amount | float }}
+            {% else %}
+              {% set tariff = state_attr('sensor.octopus_energy_electricity_your_meter_serial_your_import_mpan_current_accumulative_cost', 'tariff_code') %}
+              {% set octopus_estimate = state_attr('sensor.octopus_energy_electricity_your_meter_serial_your_import_mpan_current_accumulative_cost', 'total_without_standing_charge') %}
+              {{ octopus_estimate | float if tariff is string and tariff.startswith('E-1R-IOG-SMB') and is_number(octopus_estimate) else none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_import_cost_today') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_net_cost_today
+        unique_id: octopus_display_net_cost_today
+        name: Display Net Cost Today
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set import_cost = states('sensor.octopus_display_import_cost_today') %}
+            {% set standing = states('sensor.agile_standing_charge_today') %}
+            {% set export = states('sensor.agile_export_revenue_today') %}
+            {% if is_number(import_cost) and is_number(standing) and is_number(export) %}
+              {{ ((import_cost | float) + (standing | float) - (export | float)) | round(2) }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_net_cost_today') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_net_energy_cost_today
+        unique_id: octopus_display_net_energy_cost_today
+        name: Display Net Energy Cost Today
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set import_cost = states('sensor.octopus_display_import_cost_today') %}
+            {% set standing = 0 %}
+            {% set export = states('sensor.agile_export_revenue_today') %}
+            {% if is_number(import_cost) and is_number(standing) and is_number(export) %}
+              {{ ((import_cost | float) + (standing | float) - (export | float)) | round(2) }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_net_cost_daily_meter') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_average_house_cost_today
+        unique_id: octopus_display_average_house_cost_today
+        name: Display Average House Cost Today
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set cost = states('sensor.octopus_display_net_energy_cost_today') %}
+            {% set kwh = states('sensor.agile_household_load_actual_today') %}
+            {{ ((cost | float) * 100 / (kwh | float)) | round(3) if is_number(cost) and (kwh | float(0)) > 0 else none }}
+          {% else %}
+            {% set native = states('sensor.agile_average_price_per_kwh_used_today') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_average_bill_cost_today
+        unique_id: octopus_display_average_bill_cost_today
+        name: Display Average Bill Cost Today
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set cost = states('sensor.octopus_display_net_cost_today') %}
+            {% set kwh = states('sensor.agile_grid_import_daily') %}
+            {{ ((cost | float) * 100 / (kwh | float)) | round(3) if is_number(cost) and (kwh | float(0)) > 0 else none }}
+          {% else %}
+            {% set native = states('sensor.agile_bill_average_cost_per_kwh_daily') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_average_import_cost_today
+        unique_id: octopus_display_average_import_cost_today
+        name: Display Average Import Cost Today
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set cost = states('sensor.octopus_display_import_cost_today') %}
+            {% set kwh = states('sensor.agile_grid_import_daily') %}
+            {{ ((cost | float) * 100 / (kwh | float)) | round(3) if is_number(cost) and (kwh | float(0)) > 0 else none }}
+          {% else %}
+            {% set native = states('sensor.agile_cost_average_import_rate_daily') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_import_cost_week
+        unique_id: octopus_display_import_cost_week
+        name: Display Import Cost Week
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set amount = state_attr('sensor.octopus_reconciled_import_cost', 'week_gbp') %}
+            {% set local_day = state_attr('sensor.octopus_reconciled_import_cost', 'today_date') %}
+            {% if is_number(amount) and (not local_day or local_day == now().date().isoformat()) %}
+              {{ amount | float }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_import_cost_weekly') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_net_cost_week
+        unique_id: octopus_display_net_cost_week
+        name: Display Net Cost Week
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set import_cost = states('sensor.octopus_display_import_cost_week') %}
+            {% set standing = states('sensor.agile_standing_charge_weekly') %}
+            {% set export = states('sensor.agile_export_revenue_weekly') %}
+            {% if is_number(import_cost) and is_number(standing) and is_number(export) %}
+              {{ ((import_cost | float) + (standing | float) - (export | float)) | round(2) }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_net_cost_weekly_meter') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_import_cost_month
+        unique_id: octopus_display_import_cost_month
+        name: Display Import Cost Month
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set amount = state_attr('sensor.octopus_reconciled_import_cost', 'month_gbp') %}
+            {% set local_day = state_attr('sensor.octopus_reconciled_import_cost', 'today_date') %}
+            {% if is_number(amount) and (not local_day or local_day == now().date().isoformat()) %}
+              {{ amount | float }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_import_cost_monthly') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_net_cost_month
+        unique_id: octopus_display_net_cost_month
+        name: Display Net Cost Month
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set import_cost = states('sensor.octopus_display_import_cost_month') %}
+            {% set standing = states('sensor.agile_standing_charge_monthly') %}
+            {% set export = states('sensor.agile_export_revenue_monthly') %}
+            {% if is_number(import_cost) and is_number(standing) and is_number(export) %}
+              {{ ((import_cost | float) + (standing | float) - (export | float)) | round(2) }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_net_cost_monthly_meter') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_average_bill_cost_month
+        unique_id: octopus_display_average_bill_cost_month
+        name: Display Average Bill Cost Month
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set cost = states('sensor.octopus_display_net_cost_month') %}
+            {% set kwh = states('sensor.agile_grid_import_monthly') %}
+            {{ ((cost | float) * 100 / (kwh | float)) | round(3) if is_number(cost) and (kwh | float(0)) > 0 else none }}
+          {% else %}
+            {% set native = states('sensor.agile_bill_average_cost_per_kwh_monthly') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_average_import_cost_month
+        unique_id: octopus_display_average_import_cost_month
+        name: Display Average Import Cost Month
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set cost = states('sensor.octopus_display_import_cost_month') %}
+            {% set kwh = states('sensor.agile_grid_import_monthly') %}
+            {{ ((cost | float) * 100 / (kwh | float)) | round(3) if is_number(cost) and (kwh | float(0)) > 0 else none }}
+          {% else %}
+            {% set native = states('sensor.agile_cost_average_import_rate_monthly') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_import_cost_year
+        unique_id: octopus_display_import_cost_year
+        name: Display Import Cost Year
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set amount = state_attr('sensor.octopus_reconciled_import_cost', 'year_gbp') %}
+            {% set local_day = state_attr('sensor.octopus_reconciled_import_cost', 'today_date') %}
+            {% if is_number(amount) and (not local_day or local_day == now().date().isoformat()) %}
+              {{ amount | float }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_import_cost_yearly') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_net_cost_year
+        unique_id: octopus_display_net_cost_year
+        name: Display Net Cost Year
+        unit_of_measurement: GBP
+        device_class: monetary
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set import_cost = states('sensor.octopus_display_import_cost_year') %}
+            {% set standing = states('sensor.agile_standing_charge_yearly') %}
+            {% set export = states('sensor.agile_export_revenue_yearly') %}
+            {% if is_number(import_cost) and is_number(standing) and is_number(export) %}
+              {{ ((import_cost | float) + (standing | float) - (export | float)) | round(2) }}
+            {% else %}
+              {{ none }}
+            {% endif %}
+          {% else %}
+            {% set native = states('sensor.agile_net_cost_yearly_meter') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_average_bill_cost_year
+        unique_id: octopus_display_average_bill_cost_year
+        name: Display Average Bill Cost Year
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set cost = states('sensor.octopus_display_net_cost_year') %}
+            {% set kwh = states('sensor.agile_grid_import_yearly') %}
+            {{ ((cost | float) * 100 / (kwh | float)) | round(3) if is_number(cost) and (kwh | float(0)) > 0 else none }}
+          {% else %}
+            {% set native = states('sensor.agile_bill_average_cost_per_kwh_yearly') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
+      - default_entity_id: sensor.octopus_display_average_import_cost_year
+        unique_id: octopus_display_average_import_cost_year
+        name: Display Average Import Cost Year
+        unit_of_measurement: p/kWh
+        state: >-
+          {% if is_state('input_select.energy_import_tariff', 'Intelligent Go Max') %}
+            {% set cost = states('sensor.octopus_display_import_cost_year') %}
+            {% set kwh = states('sensor.agile_grid_import_yearly') %}
+            {{ ((cost | float) * 100 / (kwh | float)) | round(3) if is_number(cost) and (kwh | float(0)) > 0 else none }}
+          {% else %}
+            {% set native = states('sensor.agile_cost_average_import_rate_yearly') %}
+            {{ native | float if is_number(native) else none }}
+          {% endif %}
